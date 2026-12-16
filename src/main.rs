@@ -5,6 +5,7 @@ mod db;
 mod inspect;
 mod logs;
 mod news;
+mod proxy;
 mod secret;
 mod short;
 mod site;
@@ -38,6 +39,7 @@ pub struct AppState {
     pub news_cache: Arc<RwLock<Option<news::NewsCacheEntry>>>,
     pub contact_rate_limiter: contact::RateLimiter,
     pub login_rate_limiter: auth::LoginRateLimiter,
+    pub proxy_rate_limiter: proxy::ProxyRateLimiter,
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub admin_token: Option<String>,
@@ -66,6 +68,7 @@ async fn index() -> Json<IndexResponse> {
             "GET  /v1/inspect/dns?host=example.com",
             "GET  /v1/inspect/ssl?host=example.com&port=443",
             "GET  /v1/inspect/http?url=https://example.com",
+            "POST /v1/proxy",
             "POST /v1/bins",
             "ANY  /v1/hook/{bin_id}",
             "GET  /v1/bins/{bin_id}/requests",
@@ -163,6 +166,7 @@ async fn main() {
         news_cache: Arc::new(RwLock::new(None)),
         contact_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         login_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+        proxy_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id: non_empty_env("TELEGRAM_CHAT_ID"),
         admin_token: non_empty_env("ADMIN_TOKEN"),
@@ -185,6 +189,7 @@ async fn main() {
         .route("/v1/inspect/dns", get(inspect::inspect_dns))
         .route("/v1/inspect/ssl", get(inspect::inspect_ssl))
         .route("/v1/inspect/http", get(inspect::inspect_http))
+        .route("/v1/proxy", post(proxy::proxy_http))
         .route("/v1/bins", post(bins::create_bin))
         .route("/v1/hook/{bin_id}", any(bins::capture_hook_root))
         .route("/v1/hook/{bin_id}/{*subpath}", any(bins::capture_hook_subpath))
