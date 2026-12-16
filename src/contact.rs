@@ -25,6 +25,7 @@ pub type RateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
 pub struct ContactRequest {
     pub nama: String,
     pub email: String,
+    #[serde(default)]
     pub telepon: String,
     pub pesan: String,
     /// Honeypot field — bots tend to fill this; real users leave it empty.
@@ -51,6 +52,7 @@ pub struct ContactMessageItem {
     pub id: String,
     pub nama: String,
     pub email: String,
+    #[serde(default)]
     pub telepon: String,
     pub pesan: String,
     pub remote_ip: String,
@@ -198,12 +200,14 @@ pub async fn submit_contact(
             "Format alamat email tidak valid.",
         ));
     }
-    let digits_count = telepon.chars().filter(|c| c.is_ascii_digit()).count();
-    if digits_count < 9 || telepon.len() > 30 {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "Nomor telepon minimal 9 digit angka (maksimal 30 karakter).",
-        ));
+    if !telepon.is_empty() {
+        let digits_count = telepon.chars().filter(|c| c.is_ascii_digit()).count();
+        if digits_count < 9 || telepon.len() > 30 {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Nomor telepon minimal 9 digit angka (maksimal 30 karakter).",
+            ));
+        }
     }
     if pesan.chars().count() < 5 || pesan.chars().count() > 5000 {
         return Err(err(
@@ -270,7 +274,7 @@ pub async fn submit_contact(
              <b>Pesan:</b>\n{}",
             escape_html(nama),
             escape_html(email),
-            escape_html(telepon),
+            escape_html(if telepon.is_empty() { "-" } else { telepon }),
             escape_html(&remote_ip),
             escape_html(pesan),
         );
