@@ -96,6 +96,22 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             updated_by TEXT NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
+        "CREATE TABLE IF NOT EXISTS docs_sections (
+            id SERIAL PRIMARY KEY,
+            slug TEXT UNIQUE NOT NULL,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'Umum',
+            badge TEXT NOT NULL DEFAULT 'DOC',
+            summary TEXT NOT NULL DEFAULT '',
+            content_md TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            published BOOLEAN NOT NULL DEFAULT TRUE,
+            updated_by TEXT NOT NULL DEFAULT 'system',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_docs_sections_order
+            ON docs_sections(sort_order ASC, id ASC)",
     ];
 
     for sql in statements {

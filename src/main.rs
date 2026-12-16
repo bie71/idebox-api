@@ -2,6 +2,7 @@ mod auth;
 mod bins;
 mod contact;
 mod db;
+mod docs;
 mod inspect;
 mod logs;
 mod news;
@@ -95,6 +96,11 @@ async fn index() -> Json<IndexResponse> {
             "GET  /v1/site/config",
             "PUT  /v1/site/config",
             "DELETE /v1/site/config",
+            "GET  /v1/docs",
+            "POST /v1/docs",
+            "PUT  /v1/docs/{id}",
+            "DELETE /v1/docs/{id}",
+            "POST /v1/docs/reset-defaults",
         ],
     })
 }
@@ -147,6 +153,8 @@ async fn main() {
     ) {
         auth::seed_admin_user(&db, &admin_user, &admin_pass).await;
     }
+
+    docs::seed_default_docs_if_empty(&db).await;
 
     // Periodic cleanup of expired burn-after-reading secrets & admin sessions (every 10 minutes)
     let cleanup_pool = db.clone();
@@ -225,6 +233,12 @@ async fn main() {
                 .put(site::save_site_config)
                 .delete(site::reset_site_config),
         )
+        .route("/v1/docs", get(docs::list_docs).post(docs::create_doc))
+        .route(
+            "/v1/docs/{id}",
+            axum::routing::put(docs::update_doc).delete(docs::delete_doc),
+        )
+        .route("/v1/docs/reset-defaults", post(docs::reset_default_docs))
         .layer(RequestBodyLimitLayer::new(128 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
