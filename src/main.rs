@@ -77,6 +77,10 @@ async fn index() -> Json<IndexResponse> {
             "POST /v1/auth/login",
             "GET  /v1/auth/me",
             "POST /v1/auth/logout",
+            "GET  /v1/users",
+            "POST /v1/users",
+            "PUT  /v1/users/{id}",
+            "DELETE /v1/users/{id}",
             "POST /v1/contact",
             "GET  /v1/contact/messages",
             "DELETE /v1/contact/messages/{id}",
@@ -195,6 +199,11 @@ async fn main() {
         .route("/v1/auth/login", post(auth::login))
         .route("/v1/auth/me", get(auth::me))
         .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/users", get(auth::list_users).post(auth::create_user))
+        .route(
+            "/v1/users/{id}",
+            axum::routing::put(auth::update_user).delete(auth::delete_user),
+        )
         .route("/v1/contact", post(contact::submit_contact))
         .route("/v1/contact/messages", get(contact::list_contact_messages))
         .route(

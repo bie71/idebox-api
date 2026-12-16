@@ -3,13 +3,14 @@ use argon2::{
     Argon2,
 };
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::{
     collections::HashMap,
@@ -26,6 +27,14 @@ const SESSION_TTL_DAYS: i64 = 7;
 
 pub type LoginRateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
 
+#[derive(Clone)]
+pub struct AuthUser {
+    pub id: i32,
+    pub username: String,
+    pub role: String,
+    pub permissions: Value,
+}
+
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub username: String,
@@ -37,6 +46,8 @@ pub struct LoginResponse {
     pub ok: bool,
     pub token: String,
     pub username: String,
+    pub role: String,
+    pub permissions: Value,
     pub expires_at: String,
 }
 
@@ -44,6 +55,8 @@ pub struct LoginResponse {
 pub struct MeResponse {
     pub authenticated: bool,
     pub username: String,
+    pub role: String,
+    pub permissions: Value,
     pub expires_at: String,
 }
 
@@ -51,6 +64,73 @@ pub struct MeResponse {
 pub struct AuthError {
     pub ok: bool,
     pub error: String,
+}
+
+#[derive(Serialize)]
+pub struct UserItem {
+    pub id: i32,
+    pub username: String,
+    pub role: String,
+    pub permissions: Value,
+    pub created_at: String,
+}
+
+#[derive(Serialize)]
+pub struct ListUsersResponse {
+    pub count: usize,
+    pub users: Vec<UserItem>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_mock_role")]
+    pub role: String,
+    #[serde(default)]
+    pub permissions: Option<Value>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateUserRequest {
+    pub role: Option<String>,
+    pub permissions: Option<Value>,
+    pub password: Option<String>,
+}
+
+fn default_mock_role() -> String {
+    "mock_user".to_string()
+}
+
+fn default_permissions_for_role(role: &str) -> Value {
+    if role == "admin" {
+        json!({
+            "mock_read": true,
+            "mock_edit": true,
+            "mock_delete": true,
+            "mock_restart": true,
+            "mock_logs": true
+        })
+    } else {
+        json!({
+            "mock_read": true,
+            "mock_edit": true,
+            "mock_delete": false,
+            "mock_restart": false,
+            "mock_logs": true
+        })
+    }
+}
+
+fn normalize_role(raw: &str) -> Result<String, (StatusCode, Json<AuthError>)> {
+    let r = raw.trim().to_lowercase();
+    match r.as_str() {
+        "admin" | "mock_user" => Ok(r),
+        _ => Err(err(
+            StatusCode::BAD_REQUEST,
+            "Role harus 'admin' atau 'mock_user'.",
+        )),
+    }
 }
 
 fn gen_session_token() -> String {
@@ -97,11 +177,14 @@ pub async fn seed_admin_user(pool: &PgPool, username: &str, password: &str) {
         }
         Ok(None) => match hash_password(password) {
             Ok(hash) => {
+                let perms = default_permissions_for_role("admin");
                 if let Err(e) = sqlx::query(
-                    "INSERT INTO admin_users (username, password_hash) VALUES ($1, $2)",
+                    "INSERT INTO admin_users (username, password_hash, role, permissions)
+                     VALUES ($1, $2, 'admin', $3)",
                 )
                 .bind(&uname)
                 .bind(&hash)
+                .bind(&perms)
                 .execute(pool)
                 .await
                 {
@@ -162,18 +245,22 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Validates either a PostgreSQL admin_sessions Bearer token or the static ADMIN_TOKEN fallback.
-pub async fn verify_admin_request(state: &AppState, headers: &HeaderMap) -> Option<String> {
+pub async fn verify_session_user(state: &AppState, headers: &HeaderMap) -> Option<AuthUser> {
     let token = extract_bearer(headers)?;
 
     if let Some(static_tok) = state.admin_token.as_deref() {
         if !static_tok.is_empty() && token == static_tok {
-            return Some("admin-token".to_string());
+            return Some(AuthUser {
+                id: 0,
+                username: "admin-token".to_string(),
+                role: "admin".to_string(),
+                permissions: default_permissions_for_role("admin"),
+            });
         }
     }
 
     let row = sqlx::query(
-        "SELECT u.username
+        "SELECT u.id, u.username, u.role, u.permissions
          FROM admin_sessions s
          JOIN admin_users u ON u.id = s.user_id
          WHERE s.token = $1 AND s.expires_at > NOW()",
@@ -183,7 +270,29 @@ pub async fn verify_admin_request(state: &AppState, headers: &HeaderMap) -> Opti
     .await
     .ok()??;
 
-    row.try_get("username").ok()
+    let role: String = row
+        .try_get("role")
+        .unwrap_or_else(|_| "admin".to_string());
+    let perms: Value = row
+        .try_get("permissions")
+        .unwrap_or_else(|_| default_permissions_for_role(&role));
+
+    Some(AuthUser {
+        id: row.try_get("id").unwrap_or(0),
+        username: row.try_get("username").unwrap_or_default(),
+        role,
+        permissions: perms,
+    })
+}
+
+/// Validates that the caller is an authenticated user with role == 'admin'.
+pub async fn verify_admin_request(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let user = verify_session_user(state, headers).await?;
+    if user.role == "admin" {
+        Some(user.username)
+    } else {
+        None
+    }
 }
 
 pub async fn login(
@@ -218,7 +327,9 @@ pub async fn login(
     }
 
     let row = sqlx::query(
-        "SELECT id, username, password_hash FROM admin_users WHERE username = $1",
+        "SELECT id, username, password_hash, role, permissions
+         FROM admin_users
+         WHERE username = $1",
     )
     .bind(&username)
     .fetch_optional(&state.db)
@@ -245,6 +356,15 @@ pub async fn login(
         .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Data user tidak valid."))?;
     let stored_username: String = row.try_get("username").unwrap_or(username);
     let password_hash: String = row.try_get("password_hash").unwrap_or_default();
+    let role: String = row
+        .try_get("role")
+        .unwrap_or_else(|_| "admin".to_string());
+    let permissions: Value = if role == "admin" {
+        default_permissions_for_role("admin")
+    } else {
+        row.try_get("permissions")
+            .unwrap_or_else(|_| default_permissions_for_role(&role))
+    };
 
     if !verify_password(&password, &password_hash) {
         crate::logs::record_log(
@@ -282,7 +402,7 @@ pub async fn login(
         "auth.login.success",
         &stored_username,
         &ip,
-        "Admin berhasil login",
+        &format!("Berhasil login (role: {role})"),
     )
     .await;
 
@@ -290,6 +410,8 @@ pub async fn login(
         ok: true,
         token,
         username: stored_username,
+        role,
+        permissions,
         expires_at: expires_at.to_rfc3339(),
     }))
 }
@@ -303,7 +425,7 @@ pub async fn me(
     };
 
     let row = sqlx::query(
-        "SELECT u.username, s.expires_at
+        "SELECT u.username, u.role, u.permissions, s.expires_at
          FROM admin_sessions s
          JOIN admin_users u ON u.id = s.user_id
          WHERE s.token = $1 AND s.expires_at > NOW()",
@@ -318,6 +440,15 @@ pub async fn me(
     };
 
     let username: String = row.try_get("username").unwrap_or_default();
+    let role: String = row
+        .try_get("role")
+        .unwrap_or_else(|_| "admin".to_string());
+    let permissions: Value = if role == "admin" {
+        default_permissions_for_role("admin")
+    } else {
+        row.try_get("permissions")
+            .unwrap_or_else(|_| default_permissions_for_role(&role))
+    };
     let expires_at: DateTime<Utc> = row
         .try_get("expires_at")
         .unwrap_or_else(|_| Utc::now());
@@ -325,6 +456,8 @@ pub async fn me(
     Ok(Json(MeResponse {
         authenticated: true,
         username,
+        role,
+        permissions,
         expires_at: expires_at.to_rfc3339(),
     }))
 }
@@ -335,16 +468,304 @@ pub async fn logout(
 ) -> StatusCode {
     let ip = extract_client_ip(&headers);
     if let Some(token) = extract_bearer(&headers) {
-        let actor = verify_admin_request(&state, &headers)
+        let actor = verify_session_user(&state, &headers)
             .await
-            .unwrap_or_else(|| "admin".to_string());
+            .map(|u| u.username)
+            .unwrap_or_else(|| "user".to_string());
         let _ = sqlx::query("DELETE FROM admin_sessions WHERE token = $1")
             .bind(token)
             .execute(&state.db)
             .await;
-        crate::logs::record_log(&state.db, "auth.logout", &actor, &ip, "Admin logout").await;
+        crate::logs::record_log(&state.db, "auth.logout", &actor, &ip, "Logout").await;
     }
     StatusCode::NO_CONTENT
+}
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ListUsersResponse>, StatusCode> {
+    if verify_admin_request(&state, &headers).await.is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let rows = sqlx::query(
+        "SELECT id, username, role, permissions, created_at
+         FROM admin_users
+         ORDER BY id ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut users = Vec::with_capacity(rows.len());
+    for row in rows {
+        let role: String = row.try_get("role").unwrap_or_else(|_| "admin".to_string());
+        let permissions: Value = if role == "admin" {
+            default_permissions_for_role("admin")
+        } else {
+            row.try_get("permissions")
+                .unwrap_or_else(|_| default_permissions_for_role(&role))
+        };
+        let created_at: DateTime<Utc> = row
+            .try_get("created_at")
+            .unwrap_or_else(|_| Utc::now());
+        users.push(UserItem {
+            id: row.try_get("id").unwrap_or(0),
+            username: row.try_get("username").unwrap_or_default(),
+            role,
+            permissions,
+            created_at: created_at.to_rfc3339(),
+        });
+    }
+
+    Ok(Json(ListUsersResponse {
+        count: users.len(),
+        users,
+    }))
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<UserItem>), (StatusCode, Json<AuthError>)> {
+    let Some(admin_actor) = verify_admin_request(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let username = payload.username.trim().to_lowercase();
+    if username.len() < 3
+        || username.len() > 32
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Username harus 3–32 karakter (huruf, angka, ., -, _).",
+        ));
+    }
+
+    if payload.password.len() < 6 || payload.password.len() > 128 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Password minimal 6 karakter.",
+        ));
+    }
+
+    let role = normalize_role(&payload.role)?;
+    let permissions = if role == "admin" {
+        default_permissions_for_role("admin")
+    } else {
+        payload
+            .permissions
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| default_permissions_for_role("mock_user"))
+    };
+
+    let password_hash = hash_password(&payload.password)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal hash password."))?;
+
+    let now = Utc::now();
+    let row = sqlx::query(
+        "INSERT INTO admin_users (username, password_hash, role, permissions, created_at)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id",
+    )
+    .bind(&username)
+    .bind(&password_hash)
+    .bind(&role)
+    .bind(&permissions)
+    .bind(now)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.code().as_deref() == Some("23505") {
+                return err(StatusCode::CONFLICT, "Username sudah digunakan.");
+            }
+        }
+        err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuat user baru.")
+    })?;
+
+    let id: i32 = row.try_get("id").unwrap_or(0);
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "users.created",
+        &admin_actor,
+        &ip,
+        &format!("Membuat user '{username}' (role: {role})"),
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(UserItem {
+            id,
+            username,
+            role,
+            permissions,
+            created_at: now.to_rfc3339(),
+        }),
+    ))
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+    Json(payload): Json<UpdateUserRequest>,
+) -> Result<Json<UserItem>, (StatusCode, Json<AuthError>)> {
+    let Some(admin_user) = verify_session_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+    if admin_user.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Akses khusus admin."));
+    }
+
+    let existing = sqlx::query(
+        "SELECT id, username, role, permissions, created_at FROM admin_users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mengambil data user."))?;
+
+    let Some(existing) = existing else {
+        return Err(err(StatusCode::NOT_FOUND, "User tidak ditemukan."));
+    };
+
+    let username: String = existing.try_get("username").unwrap_or_default();
+    let current_role: String = existing.try_get("role").unwrap_or_else(|_| "admin".to_string());
+    let current_perms: Value = existing
+        .try_get("permissions")
+        .unwrap_or_else(|_| default_permissions_for_role(&current_role));
+    let created_at: DateTime<Utc> = existing
+        .try_get("created_at")
+        .unwrap_or_else(|_| Utc::now());
+
+    let new_role = match payload.role {
+        Some(ref r) => normalize_role(r)?,
+        None => current_role,
+    };
+
+    // Prevent self-demotion from admin
+    if admin_user.id == id && new_role != "admin" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Tidak dapat menurunkan role akun sendiri.",
+        ));
+    }
+
+    let new_perms = if new_role == "admin" {
+        default_permissions_for_role("admin")
+    } else {
+        payload
+            .permissions
+            .filter(|v| v.is_object())
+            .unwrap_or(current_perms)
+    };
+
+    if let Some(ref new_pass) = payload.password {
+        if !new_pass.is_empty() {
+            if new_pass.len() < 6 || new_pass.len() > 128 {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "Password baru minimal 6 karakter.",
+                ));
+            }
+            let hash = hash_password(new_pass)
+                .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal hash password."))?;
+            sqlx::query(
+                "UPDATE admin_users SET role = $1, permissions = $2, password_hash = $3 WHERE id = $4",
+            )
+            .bind(&new_role)
+            .bind(&new_perms)
+            .bind(&hash)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui user."))?;
+        } else {
+            sqlx::query("UPDATE admin_users SET role = $1, permissions = $2 WHERE id = $3")
+                .bind(&new_role)
+                .bind(&new_perms)
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui user."))?;
+        }
+    } else {
+        sqlx::query("UPDATE admin_users SET role = $1, permissions = $2 WHERE id = $3")
+            .bind(&new_role)
+            .bind(&new_perms)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui user."))?;
+    }
+
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "users.updated",
+        &admin_user.username,
+        &ip,
+        &format!("Memperbarui akses user '{username}' (role: {new_role})"),
+    )
+    .await;
+
+    Ok(Json(UserItem {
+        id,
+        username,
+        role: new_role,
+        permissions: new_perms,
+        created_at: created_at.to_rfc3339(),
+    }))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+) -> Result<StatusCode, (StatusCode, Json<AuthError>)> {
+    let Some(admin_user) = verify_session_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+    if admin_user.role != "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "Akses khusus admin."));
+    }
+    if admin_user.id == id {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Tidak dapat menghapus akun sendiri.",
+        ));
+    }
+
+    let deleted = sqlx::query("DELETE FROM admin_users WHERE id = $1 RETURNING username")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus user."))?;
+
+    let Some(row) = deleted else {
+        return Err(err(StatusCode::NOT_FOUND, "User tidak ditemukan."));
+    };
+
+    let uname: String = row.try_get("username").unwrap_or_default();
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "users.deleted",
+        &admin_user.username,
+        &ip,
+        &format!("Menghapus user '{uname}'"),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn cleanup_expired_sessions(pool: &PgPool) {

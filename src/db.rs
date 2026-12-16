@@ -66,8 +66,12 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             id SERIAL PRIMARY KEY,
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'admin',
+            permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
+        "ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin'",
+        "ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS permissions JSONB NOT NULL DEFAULT '{}'::jsonb",
         "CREATE TABLE IF NOT EXISTS admin_sessions (
             token TEXT PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
