@@ -15,9 +15,7 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 1001 -m idebox \
-    && mkdir -p /data \
-    && chown idebox:idebox /data
+    && useradd -r -u 1001 -m idebox
 
 COPY --from=builder /app/target/release/idebox-api /usr/local/bin/idebox-api
 
