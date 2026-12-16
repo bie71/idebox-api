@@ -7,6 +7,7 @@ mod logs;
 mod news;
 mod secret;
 mod short;
+mod site;
 mod ssrf;
 
 use axum::{
@@ -84,6 +85,9 @@ async fn index() -> Json<IndexResponse> {
             "POST /v1/secret/{id}/burn",
             "GET  /v1/logs",
             "DELETE /v1/logs",
+            "GET  /v1/site/config",
+            "PUT  /v1/site/config",
+            "DELETE /v1/site/config",
         ],
     })
 }
@@ -162,7 +166,13 @@ async fn main() {
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
     let app = Router::new()
@@ -195,6 +205,12 @@ async fn main() {
         .route("/v1/secret/{id}/meta", get(secret::secret_meta))
         .route("/v1/secret/{id}/burn", post(secret::burn_secret))
         .route("/v1/logs", get(logs::list_logs).delete(logs::clear_logs))
+        .route(
+            "/v1/site/config",
+            get(site::get_site_config)
+                .put(site::save_site_config)
+                .delete(site::reset_site_config),
+        )
         .layer(RequestBodyLimitLayer::new(128 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

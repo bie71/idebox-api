@@ -86,6 +86,12 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         )",
         "CREATE INDEX IF NOT EXISTS idx_activity_logs_created
             ON activity_logs(created_at DESC)",
+        "CREATE TABLE IF NOT EXISTS site_config (
+            key TEXT PRIMARY KEY,
+            value_json JSONB NOT NULL,
+            updated_by TEXT NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
     ];
 
     for sql in statements {
