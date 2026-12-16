@@ -4,9 +4,10 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     Json,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rand::{distributions::Alphanumeric, Rng};
 use serde::Serialize;
+use sqlx::Row;
 use std::collections::BTreeMap;
 
 use crate::AppState;
@@ -62,15 +63,15 @@ pub async fn create_bin(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<CreateBinResponse>), StatusCode> {
     let id = gen_id(10);
-    let now = Utc::now().to_rfc3339();
-    {
-        let conn = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        conn.execute(
-            "INSERT INTO webhook_bins (id, created_at) VALUES (?1, ?2)",
-            rusqlite::params![id, now],
-        )
+    let now = Utc::now();
+
+    sqlx::query("INSERT INTO webhook_bins (id, created_at) VALUES ($1, $2)")
+        .bind(&id)
+        .bind(now)
+        .execute(&state.db)
+        .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+
     let base = &state.public_base_url;
     Ok((
         StatusCode::CREATED,
@@ -78,7 +79,7 @@ pub async fn create_bin(
             hook_url: format!("{base}/v1/hook/{id}"),
             inspect_url: format!("{base}/v1/bins/{id}/requests"),
             id,
-            created_at: now,
+            created_at: now.to_rfc3339(),
         }),
     ))
 }
@@ -91,7 +92,7 @@ pub async fn capture_hook_root(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<WebhookCaptureResponse>, StatusCode> {
-    capture_inner(state, bin_id, "/".to_string(), method, uri, headers, body)
+    capture_inner(state, bin_id, "/".to_string(), method, uri, headers, body).await
 }
 
 pub async fn capture_hook_subpath(
@@ -102,10 +103,10 @@ pub async fn capture_hook_subpath(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<WebhookCaptureResponse>, StatusCode> {
-    capture_inner(state, bin_id, format!("/{subpath}"), method, uri, headers, body)
+    capture_inner(state, bin_id, format!("/{subpath}"), method, uri, headers, body).await
 }
 
-fn capture_inner(
+async fn capture_inner(
     state: AppState,
     bin_id: String,
     path: String,
@@ -120,7 +121,7 @@ fn capture_inner(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now();
     let req_id = gen_id(12);
     let query = uri.query().unwrap_or("").to_string();
 
@@ -132,7 +133,9 @@ fn capture_inner(
     }
     let remote_ip = hdr_map
         .get("x-forwarded-for")
-        .cloned()
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string())
+        .or_else(|| hdr_map.get("x-real-ip").cloned())
         .unwrap_or_else(|| "unknown".to_string());
     let headers_json = serde_json::to_string(&hdr_map).unwrap_or_else(|_| "{}".to_string());
 
@@ -143,47 +146,53 @@ fn capture_inner(
     };
     let body_str = String::from_utf8_lossy(truncated).to_string();
 
-    {
-        let conn = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        // Auto-create bin if it does not exist yet
-        conn.execute(
-            "INSERT OR IGNORE INTO webhook_bins (id, created_at) VALUES (?1, ?2)",
-            rusqlite::params![bin_id, now],
-        )
+    // Auto-create bin if it does not exist yet
+    sqlx::query("INSERT INTO webhook_bins (id, created_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
+        .bind(&bin_id)
+        .bind(now)
+        .execute(&state.db)
+        .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        conn.execute(
-            "INSERT INTO webhook_requests (id, bin_id, method, path, query, headers_json, body, remote_ip, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            rusqlite::params![
-                req_id,
-                bin_id,
-                method.as_str(),
-                path,
-                query,
-                headers_json,
-                body_str,
-                remote_ip,
-                now
-            ],
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sqlx::query(
+        "INSERT INTO webhook_requests (id, bin_id, method, path, query, headers_json, body, remote_ip, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(&req_id)
+    .bind(&bin_id)
+    .bind(method.as_str())
+    .bind(&path)
+    .bind(&query)
+    .bind(&headers_json)
+    .bind(&body_str)
+    .bind(&remote_ip)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        // Keep only the latest MAX_REQUESTS_PER_BIN requests per bin
-        conn.execute(
-            "DELETE FROM webhook_requests WHERE bin_id = ?1 AND id NOT IN (
-                SELECT id FROM webhook_requests WHERE bin_id = ?1 ORDER BY created_at DESC LIMIT ?2
-             )",
-            rusqlite::params![bin_id, MAX_REQUESTS_PER_BIN],
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+    // Keep only the latest MAX_REQUESTS_PER_BIN requests per bin
+    sqlx::query(
+        "DELETE FROM webhook_requests
+         WHERE bin_id = $1
+           AND id NOT IN (
+             SELECT id FROM webhook_requests
+             WHERE bin_id = $1
+             ORDER BY created_at DESC
+             LIMIT $2
+           )",
+    )
+    .bind(&bin_id)
+    .bind(MAX_REQUESTS_PER_BIN)
+    .execute(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(WebhookCaptureResponse {
         ok: true,
         bin_id,
         request_id: req_id,
-        captured_at: now,
+        captured_at: now.to_rfc3339(),
     }))
 }
 
@@ -191,35 +200,37 @@ pub async fn list_bin_requests(
     State(state): State<AppState>,
     Path(bin_id): Path<String>,
 ) -> Result<Json<ListBinRequestsResponse>, StatusCode> {
-    let conn = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, method, path, query, headers_json, body, remote_ip, created_at
-             FROM webhook_requests WHERE bin_id = ?1 ORDER BY created_at DESC LIMIT 100",
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = sqlx::query(
+        "SELECT id, method, path, query, headers_json, body, remote_ip, created_at
+         FROM webhook_requests
+         WHERE bin_id = $1
+         ORDER BY created_at DESC
+         LIMIT 100",
+    )
+    .bind(&bin_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let rows = stmt
-        .query_map(rusqlite::params![bin_id], |row| {
-            let headers_str: String = row.get(4)?;
-            let headers: BTreeMap<String, String> =
-                serde_json::from_str(&headers_str).unwrap_or_default();
-            Ok(CapturedRequest {
-                id: row.get(0)?,
-                method: row.get(1)?,
-                path: row.get(2)?,
-                query: row.get(3)?,
-                headers,
-                body: row.get(5)?,
-                remote_ip: row.get(6)?,
-                created_at: row.get(7)?,
-            })
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in rows {
+        let headers_str: String = row.try_get("headers_json").unwrap_or_default();
+        let headers: BTreeMap<String, String> =
+            serde_json::from_str(&headers_str).unwrap_or_default();
+        let created_at: DateTime<Utc> = row
+            .try_get("created_at")
+            .unwrap_or_else(|_| Utc::now());
 
-    let mut requests = Vec::new();
-    for r in rows.flatten() {
-        requests.push(r);
+        requests.push(CapturedRequest {
+            id: row.try_get("id").unwrap_or_default(),
+            method: row.try_get("method").unwrap_or_default(),
+            path: row.try_get("path").unwrap_or_default(),
+            query: row.try_get("query").unwrap_or_default(),
+            headers,
+            body: row.try_get("body").unwrap_or_default(),
+            remote_ip: row.try_get("remote_ip").unwrap_or_default(),
+            created_at: created_at.to_rfc3339(),
+        });
     }
 
     Ok(Json(ListBinRequestsResponse {
@@ -233,11 +244,10 @@ pub async fn clear_bin_requests(
     State(state): State<AppState>,
     Path(bin_id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    let conn = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    conn.execute(
-        "DELETE FROM webhook_requests WHERE bin_id = ?1",
-        rusqlite::params![bin_id],
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sqlx::query("DELETE FROM webhook_requests WHERE bin_id = $1")
+        .bind(&bin_id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::NO_CONTENT)
 }

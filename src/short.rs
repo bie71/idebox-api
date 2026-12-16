@@ -4,9 +4,10 @@ use axum::{
     response::Redirect,
     Json,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use url::Url;
 
 use crate::AppState;
@@ -54,7 +55,10 @@ pub async fn create_short(
     let parsed = Url::parse(payload.url.trim())
         .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid target URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(err(StatusCode::BAD_REQUEST, "URL must start with http:// or https://"));
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "URL must start with http:// or https://",
+        ));
     }
 
     let code = match payload.code {
@@ -76,24 +80,23 @@ pub async fn create_short(
         _ => gen_code(),
     };
 
-    let now = Utc::now().to_rfc3339();
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "DB lock error"))?;
-        conn.execute(
-            "INSERT INTO short_links (code, target_url, clicks, created_at) VALUES (?1, ?2, 0, ?3)",
-            rusqlite::params![code, parsed.as_str(), now],
-        )
-        .map_err(|e| {
-            if e.to_string().contains("UNIQUE") {
-                err(StatusCode::CONFLICT, "Short code already exists")
-            } else {
-                err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save short link")
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO short_links (code, target_url, clicks, created_at) VALUES ($1, $2, 0, $3)",
+    )
+    .bind(&code)
+    .bind(parsed.as_str())
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| {
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.code().as_deref() == Some("23505") {
+                return err(StatusCode::CONFLICT, "Short code already exists");
             }
-        })?;
-    }
+        }
+        err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save short link")
+    })?;
 
     Ok((
         StatusCode::CREATED,
@@ -101,7 +104,7 @@ pub async fn create_short(
             short_url: format!("{}/s/{code}", state.public_base_url),
             code,
             target_url: parsed.to_string(),
-            created_at: now,
+            created_at: now.to_rfc3339(),
         }),
     ))
 }
@@ -110,23 +113,26 @@ pub async fn redirect_short(
     State(state): State<AppState>,
     Path(code): Path<String>,
 ) -> Result<Redirect, StatusCode> {
-    let now = Utc::now().to_rfc3339();
-    let target: String = {
-        let conn = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let url: String = conn
-            .query_row(
-                "SELECT target_url FROM short_links WHERE code = ?1",
-                rusqlite::params![code],
-                |row| row.get(0),
-            )
-            .map_err(|_| StatusCode::NOT_FOUND)?;
+    let now = Utc::now();
+    let row = sqlx::query(
+        "UPDATE short_links
+         SET clicks = clicks + 1, last_clicked_at = $2
+         WHERE code = $1
+         RETURNING target_url",
+    )
+    .bind(&code)
+    .bind(now)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let _ = conn.execute(
-            "UPDATE short_links SET clicks = clicks + 1, last_clicked_at = ?2 WHERE code = ?1",
-            rusqlite::params![code, now],
-        );
-        url
+    let Some(row) = row else {
+        return Err(StatusCode::NOT_FOUND);
     };
+
+    let target: String = row
+        .try_get("target_url")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Redirect::temporary(&target))
 }
@@ -135,23 +141,34 @@ pub async fn short_stats(
     State(state): State<AppState>,
     Path(code): Path<String>,
 ) -> Result<Json<ShortStatsResponse>, StatusCode> {
-    let conn = state.db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let stats = conn
-        .query_row(
-            "SELECT code, target_url, clicks, created_at, last_clicked_at FROM short_links WHERE code = ?1",
-            rusqlite::params![code],
-            |row| {
-                Ok(ShortStatsResponse {
-                    code: row.get(0)?,
-                    target_url: row.get(1)?,
-                    clicks: row.get(2)?,
-                    created_at: row.get(3)?,
-                    last_clicked_at: row.get(4)?,
-                })
-            },
-        )
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(Json(stats))
+    let row = sqlx::query(
+        "SELECT code, target_url, clicks, created_at, last_clicked_at
+         FROM short_links
+         WHERE code = $1",
+    )
+    .bind(&code)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let Some(row) = row else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    let created_at: DateTime<Utc> = row
+        .try_get("created_at")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let last_clicked_at: Option<DateTime<Utc>> = row
+        .try_get("last_clicked_at")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(ShortStatsResponse {
+        code: row.try_get("code").unwrap_or_default(),
+        target_url: row.try_get("target_url").unwrap_or_default(),
+        clicks: row.try_get("clicks").unwrap_or(0),
+        created_at: created_at.to_rfc3339(),
+        last_clicked_at: last_clicked_at.map(|dt| dt.to_rfc3339()),
+    }))
 }
 
 fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ShortError>) {

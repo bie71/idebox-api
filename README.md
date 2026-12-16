@@ -1,8 +1,23 @@
 # ⚡ idebox-api
 
-Lightweight, ultra-low-memory **Rust (Axum + SQLite + rustls)** utility API powering [`https://api.idebox.my.id`](https://api.idebox.my.id) and live tools on [`https://www.idebox.my.id`](https://www.idebox.my.id).
+Lightweight, ultra-low-memory **Rust (Axum + PostgreSQL + rustls)** utility API powering [`https://api.idebox.my.id`](https://api.idebox.my.id) and live tools on [`https://www.idebox.my.id`](https://www.idebox.my.id).
 
-Runs isolated inside a **Podman Quadlet** container (`~1 MB` RAM idle) behind **Caddy** auto-HTTPS.
+Runs isolated inside a **Podman Quadlet** container behind **Caddy** auto-HTTPS and stores persistent data in **PostgreSQL** (`sqlx` async connection pool with automatic table migrations on startup).
+
+---
+
+## 🎯 Kegunaan Setiap Fitur
+
+| Fitur | Gunanya Untuk Apa? |
+|---|---|
+| **Live SSL / DNS / HTTP Inspector** | Mengecek sertifikat TLS/HTTPS (validitas & sisa masa aktif), DNS record (`A`/`AAAA`), redirect chain, dan security headers suatu website secara real-time tanpa perlu terminal. |
+| **Webhook Inspector / Request Bin** | Membuat URL endpoint sementara untuk menangkap & menginspeksi payload webhook (header, body, query, IP) saat debugging integrasi payment gateway, GitHub webhook, atau callback API. |
+| **URL Shortener & Click Stats** | Memendekkan URL panjang ke `https://api.idebox.my.id/s/{code}` (bisa custom slug) lengkap dengan penghitung klik & timestamp klik terakhir di PostgreSQL. |
+| **Live Tech & Security News** | Mengagregasi berita teknologi & keamanan siber terbaru dari 7 media kredibel secara paralel dengan cache 15 menit agar cepat dan hemat request. |
+| **Contact Form + Telegram + Anti-Spam** | Backend resmi untuk formulir kontak di `www.idebox.my.id`: memvalidasi input, menahan bot spam (**honeypot + IP rate limit 5 req / 15 menit**), menyimpan pesan ke PostgreSQL, dan langsung mengirim notifikasi real-time ke **Telegram Bot**. |
+| **Admin Auth (PostgreSQL + Argon2id)** | Sistem login username & password untuk `/_manage-data` di `www.idebox.my.id` dengan hash Argon2id, session token 7 hari di PostgreSQL, dan proteksi brute-force (10 percobaan / 15 menit) untuk membaca & menghapus inbox pesan kontak. |
+| **Activity & Security Logs** | Mencatat riwayat aktivitas & keamanan (login sukses/gagal/rate-limit, pesan masuk, spam honeypot, penghapusan pesan, pembuatan & penghancuran burn secret) ke PostgreSQL (maks 500 log terbaru) untuk dipantau dari `/_manage-data`. |
+| **Burn-After-Reading Secret Share** | Berbagi data sensitif (`.env`, API key, password server/DB) lewat **link sekali baca**. Teks dienkripsi **AES-256-GCM di browser** (Zero-Knowledge, kunci hanya ada di `#fragment` URL), server hanya menyimpan ciphertext di PostgreSQL dan **langsung menghapusnya secara atomik** (`DELETE ... RETURNING`) begitu dibuka 1 kali atau saat TTL habis. |
 
 ---
 
@@ -12,7 +27,7 @@ Base URL: **`https://api.idebox.my.id`**
 
 ### 1. Service Info & Health
 - `GET /` — Lists available endpoints
-- `GET /health` — Service status, version, and uptime in seconds
+- `GET /health` — Service status, PostgreSQL connectivity (`postgres:ok`), version, and uptime in seconds
 
 ### 2. Live Network / SSL / DNS / HTTP Inspector
 Protected with built-in **SSRF guard** (blocks loopback, RFC1918 private networks, link-local/metadata `169.254.169.254`, CGNAT, and IPv6 ULA).
@@ -24,7 +39,7 @@ Protected with built-in **SSRF guard** (blocks loopback, RFC1918 private network
 - `GET /v1/inspect/http?url=https://www.idebox.my.id/`
   - Traces redirect hops (up to 6 hops), response headers, latency, and security headers (`HSTS`, `CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`).
 
-### 3. Webhook Inspector / Request Bin (SQLite)
+### 3. Webhook Inspector / Request Bin (PostgreSQL)
 Captures incoming requests (max 64 KB body, retains latest 100 requests per bin).
 
 - `POST /v1/bins` — Creates a new bin and returns `hook_url` & `inspect_url`
@@ -32,13 +47,44 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 - `GET /v1/bins/{bin_id}/requests` — Lists captured requests (newest first)
 - `DELETE /v1/bins/{bin_id}/requests` — Clears captured requests for a bin
 
-### 4. URL Shortener & Click Stats (SQLite)
+### 4. URL Shortener & Click Stats (PostgreSQL)
 - `POST /v1/short` — Creates a shortlink (`{"url": "https://www.idebox.my.id/", "code": "optional"}`)
-- `GET /s/{code}` — Redirects (`307`) to target URL and increments click counter
+- `GET /s/{code}` — Atomically increments click counter and redirects (`307`) to target URL
 - `GET /v1/short/{code}/stats` — Returns `{ code, target_url, clicks, created_at, last_clicked_at }`
 
 ### 5. Live Tech & Security News Aggregator
 - `GET /v1/news` — Concurrently fetches **7 sources** (The Hacker News, BleepingComputer, Ars Technica, TechCrunch, MIT Technology Review, The Verge, Hacker News YC) via `tokio::JoinSet` with a **15-minute in-memory cache**.
+
+### 6. Contact Form + Telegram Notification + Anti-Spam (PostgreSQL)
+- `POST /v1/contact`
+  - Body JSON: `{"nama": "...", "email": "...", "telepon": "...", "pesan": "...", "website": ""}`
+  - **Anti-Spam:**
+    - **Honeypot (`website`)**: Jika terisi (bot), request dijawab `200 OK` palsu tanpa disimpan & tanpa kirim Telegram.
+    - **IP Rate Limit**: Maksimal **5 request per 15 menit** per IP (`429 Too Many Requests`).
+  - Menyimpan pesan ke tabel `contact_messages` di PostgreSQL dan mengirim notifikasi asinkron ke Telegram Bot jika `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID` diset.
+- `GET /v1/contact/messages`
+  - Mengambil 50 pesan terbaru (membutuhkan `Authorization: Bearer <session_token>` dari `/v1/auth/login` atau `<ADMIN_TOKEN>`).
+- `DELETE /v1/contact/messages/{id}`
+  - Menghapus pesan kontak berdasarkan ID (membutuhkan autentikasi admin).
+
+### 8. Admin Authentication (PostgreSQL + Argon2id)
+- `POST /v1/auth/login` — Login dengan `{"username": "...", "password": "..."}` (rate limit 10x / 15 menit per IP), mengembalikan session token 7 hari.
+- `GET /v1/auth/me` — Validasi session token aktif (`Authorization: Bearer <token>`).
+- `POST /v1/auth/logout` — Menghapus session token aktif dari PostgreSQL.
+
+### 9. Activity & Security Logs (PostgreSQL)
+- `GET /v1/logs?prefix=auth.&limit=100` — Mengambil log aktivitas & keamanan terbaru (membutuhkan autentikasi admin).
+- `DELETE /v1/logs` — Membersihkan seluruh riwayat log (membutuhkan autentikasi admin).
+
+### 7. Burn-After-Reading Secret Share (PostgreSQL, Zero-Knowledge)
+- `POST /v1/secret`
+  - Body JSON: `{"ciphertext": "<base64url>", "iv": "<base64url>", "ttl_seconds": 3600}` (TTL 60 detik – 7 hari, max 96 KB).
+  - Menyimpan ciphertext ke tabel `burn_secrets` dan mengembalikan `{ id, expires_at, ttl_seconds, created_at }`.
+- `GET /v1/secret/{id}/meta`
+  - Mengecek apakah secret masih ada & belum kadaluarsa **tanpa menghapusnya** (aman dari link preview crawler WhatsApp/Telegram/Slack).
+- `POST /v1/secret/{id}/burn`
+  - Menghapus dan mengembalikan ciphertext secara atomik (`DELETE ... RETURNING`). Request kedua otomatis mendapat `404 Not Found`.
+- Background worker membersihkan secret yang sudah kadaluarsa setiap 10 menit.
 
 ---
 
@@ -48,23 +94,47 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 |---|---|
 | **Runtime & Web** | Rust, `axum` 0.8, `tokio`, `tower-http` (CORS, body limit, tracing) |
 | **TLS & HTTP** | `reqwest` (rustls), `tokio-rustls`, `webpki-roots`, `x509-parser` |
-| **Storage** | Bundled SQLite (`rusqlite`, WAL mode) |
+| **Storage** | **PostgreSQL** via `sqlx` 0.8 (`PgPool`, `tls-rustls-ring`, auto-migrations) |
 | **Container** | Multi-stage Dockerfile (`rust:1-slim-bookworm` → `debian:bookworm-slim`, non-root `uid 1001`) |
 | **Deployment** | GitHub Actions → GHCR (`ghcr.io/bie71/idebox-api:latest`) → Podman Quadlet (`systemd`) |
+
+---
+
+## ⚙️ Environment Variables
+
+| Variable | Wajib | Default | Deskripsi |
+|---|---|---|---|
+| `DATABASE_URL` | **Ya** | - | Connection string PostgreSQL, misal `postgres://idebox:secret@127.0.0.1:5432/idebox` |
+| `PORT` | Tidak | `3100` | Port HTTP server |
+| `PUBLIC_BASE_URL` | Tidak | `https://api.idebox.my.id` | Base URL publik untuk membentuk `hook_url` & `short_url` |
+| `TELEGRAM_BOT_TOKEN` | Tidak | - | Token bot dari `@BotFather` untuk notifikasi form kontak |
+| `TELEGRAM_CHAT_ID` | Tidak | - | Chat ID / User ID tujuan notifikasi Telegram |
+| `ADMIN_USERNAME` | Tidak | - | Username akun admin awal yang otomatis di-seed ke tabel `admin_users` saat startup |
+| `ADMIN_PASSWORD` | Tidak | - | Password akun admin awal (otomatis di-hash Argon2id ke PostgreSQL saat startup) |
+| `ADMIN_TOKEN` | Tidak | - | Bearer token statis opsional (fallback) untuk akses `GET /v1/contact/messages` |
 
 ---
 
 ## 💻 Local Development
 
 ```bash
-DB_PATH=./idebox.db PUBLIC_BASE_URL=http://127.0.0.1:3100 cargo run
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/idebox \
+PUBLIC_BASE_URL=http://127.0.0.1:3100 \
+TELEGRAM_BOT_TOKEN=123456:ABC... \
+TELEGRAM_CHAT_ID=987654321 \
+ADMIN_TOKEN=rahasia-admin \
+cargo run
 ```
 
 ### Build Container with Podman
 
 ```bash
 podman build -t localhost/idebox-api:latest .
-podman run --rm -p 127.0.0.1:3100:3100 localhost/idebox-api:latest
+podman run --rm -p 127.0.0.1:3100:3100 \
+  -e DATABASE_URL="postgres://idebox:password@host.containers.internal:5432/idebox" \
+  -e TELEGRAM_BOT_TOKEN="..." \
+  -e TELEGRAM_CHAT_ID="..." \
+  localhost/idebox-api:latest
 ```
 
 ---
@@ -74,3 +144,4 @@ podman run --rm -p 127.0.0.1:3100:3100 localhost/idebox-api:latest
 Configured in [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml):
 1. On push to `main`, GitHub Actions builds the multi-stage container image and pushes to `ghcr.io/bie71/idebox-api:latest`.
 2. Connects to VPS via SSH (`VPS_HOST`, `VPS_PORT`, `VPS_USER`, `VPS_SSH_KEY` repository secrets), logs in to GHCR using `GITHUB_TOKEN`, runs `podman pull`, and restarts `idebox-api.service`.
+3. Pastikan file Quadlet `/etc/containers/systemd/idebox-api.container` di VPS sudah menyertakan `Environment=DATABASE_URL=...` (dan opsional `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ADMIN_TOKEN`).

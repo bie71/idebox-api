@@ -1,47 +1,96 @@
-use rusqlite::Connection;
-use std::sync::{Arc, Mutex};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::time::Duration;
 
-pub type DbPool = Arc<Mutex<Connection>>;
+pub type DbPool = PgPool;
 
-pub fn init_db(path: &str) -> Result<DbPool, rusqlite::Error> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA foreign_keys = ON;
+pub async fn init_db(database_url: &str) -> Result<DbPool, sqlx::Error> {
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(database_url)
+        .await?;
 
-        CREATE TABLE IF NOT EXISTS webhook_bins (
+    run_migrations(&pool).await?;
+    Ok(pool)
+}
+
+async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let statements = [
+        "CREATE TABLE IF NOT EXISTS webhook_bins (
             id TEXT PRIMARY KEY,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS webhook_requests (
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE TABLE IF NOT EXISTS webhook_requests (
             id TEXT PRIMARY KEY,
-            bin_id TEXT NOT NULL,
+            bin_id TEXT NOT NULL REFERENCES webhook_bins(id) ON DELETE CASCADE,
             method TEXT NOT NULL,
             path TEXT NOT NULL,
             query TEXT NOT NULL,
             headers_json TEXT NOT NULL,
             body TEXT NOT NULL,
             remote_ip TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY (bin_id) REFERENCES webhook_bins(id) ON DELETE CASCADE
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_webhook_requests_bin_created
-            ON webhook_requests(bin_id, created_at DESC);
-
-        CREATE TABLE IF NOT EXISTS short_links (
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_webhook_requests_bin_created
+            ON webhook_requests(bin_id, created_at DESC)",
+        "CREATE TABLE IF NOT EXISTS short_links (
             code TEXT PRIMARY KEY,
             target_url TEXT NOT NULL,
-            clicks INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            last_clicked_at TEXT
-        );
-        ",
-    )?;
-    Ok(Arc::new(Mutex::new(conn)))
+            clicks BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_clicked_at TIMESTAMPTZ
+        )",
+        "CREATE TABLE IF NOT EXISTS contact_messages (
+            id TEXT PRIMARY KEY,
+            nama TEXT NOT NULL,
+            email TEXT NOT NULL,
+            telepon TEXT NOT NULL,
+            pesan TEXT NOT NULL,
+            remote_ip TEXT NOT NULL,
+            user_agent TEXT NOT NULL,
+            telegram_sent BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_contact_messages_created
+            ON contact_messages(created_at DESC)",
+        "CREATE TABLE IF NOT EXISTS burn_secrets (
+            id TEXT PRIMARY KEY,
+            ciphertext TEXT NOT NULL,
+            iv TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_burn_secrets_expires
+            ON burn_secrets(expires_at)",
+        "CREATE TABLE IF NOT EXISTS admin_users (
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE TABLE IF NOT EXISTS admin_sessions (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+            ON admin_sessions(expires_at)",
+        "CREATE TABLE IF NOT EXISTS activity_logs (
+            id BIGSERIAL PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            remote_ip TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_activity_logs_created
+            ON activity_logs(created_at DESC)",
+    ];
+
+    for sql in statements {
+        sqlx::query(sql).execute(pool).await?;
+    }
+
+    Ok(())
 }

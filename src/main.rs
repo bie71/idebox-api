@@ -1,19 +1,28 @@
+mod auth;
 mod bins;
+mod contact;
 mod db;
 mod inspect;
+mod logs;
 mod news;
+mod secret;
 mod short;
 mod ssrf;
 
 use axum::{
     extract::State,
     http::{header, Method},
-    routing::{any, get, post},
+    routing::{any, delete, get, post},
     Json, Router,
 };
 use serde::Serialize;
-use std::{net::SocketAddr, sync::Arc, time::Instant};
-use tokio::sync::RwLock;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex, RwLock};
 use tower_http::{
     cors::{Any, CorsLayer},
     limit::RequestBodyLimitLayer,
@@ -26,6 +35,11 @@ pub struct AppState {
     pub started_at: Instant,
     pub public_base_url: String,
     pub news_cache: Arc<RwLock<Option<news::NewsCacheEntry>>>,
+    pub contact_rate_limiter: contact::RateLimiter,
+    pub login_rate_limiter: auth::LoginRateLimiter,
+    pub telegram_bot_token: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub admin_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +47,7 @@ struct HealthResponse {
     status: &'static str,
     service: &'static str,
     version: &'static str,
+    database: &'static str,
     uptime_seconds: u64,
 }
 
@@ -58,17 +73,37 @@ async fn index() -> Json<IndexResponse> {
             "GET  /s/{code}",
             "GET  /v1/short/{code}/stats",
             "GET  /v1/news",
+            "POST /v1/auth/login",
+            "GET  /v1/auth/me",
+            "POST /v1/auth/logout",
+            "POST /v1/contact",
+            "GET  /v1/contact/messages",
+            "DELETE /v1/contact/messages/{id}",
+            "POST /v1/secret",
+            "GET  /v1/secret/{id}/meta",
+            "POST /v1/secret/{id}/burn",
+            "GET  /v1/logs",
+            "DELETE /v1/logs",
         ],
     })
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let db_ok = sqlx::query("SELECT 1").execute(&state.db).await.is_ok();
     Json(HealthResponse {
-        status: "ok",
+        status: if db_ok { "ok" } else { "degraded" },
         service: "idebox-api",
         version: env!("CARGO_PKG_VERSION"),
+        database: if db_ok { "postgres:ok" } else { "postgres:error" },
         uptime_seconds: state.started_at.elapsed().as_secs(),
     })
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[tokio::main]
@@ -84,19 +119,45 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3100);
-    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "/data/idebox.db".to_string());
+    let database_url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL environment variable must be set (e.g. postgres://user:pass@host:5432/idebox)");
     let public_base_url = std::env::var("PUBLIC_BASE_URL")
         .unwrap_or_else(|_| "https://api.idebox.my.id".to_string())
         .trim_end_matches('/')
         .to_string();
 
-    let db = db::init_db(&db_path).expect("failed to initialize SQLite database");
+    let db = db::init_db(&database_url)
+        .await
+        .expect("failed to initialize PostgreSQL database");
+
+    if let (Some(admin_user), Some(admin_pass)) = (
+        non_empty_env("ADMIN_USERNAME"),
+        non_empty_env("ADMIN_PASSWORD"),
+    ) {
+        auth::seed_admin_user(&db, &admin_user, &admin_pass).await;
+    }
+
+    // Periodic cleanup of expired burn-after-reading secrets & admin sessions (every 10 minutes)
+    let cleanup_pool = db.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            ticker.tick().await;
+            secret::cleanup_expired_secrets(&cleanup_pool).await;
+            auth::cleanup_expired_sessions(&cleanup_pool).await;
+        }
+    });
 
     let state = AppState {
         db,
         started_at: Instant::now(),
         public_base_url,
         news_cache: Arc::new(RwLock::new(None)),
+        contact_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+        login_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+        telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
+        telegram_chat_id: non_empty_env("TELEGRAM_CHAT_ID"),
+        admin_token: non_empty_env("ADMIN_TOKEN"),
     };
 
     let cors = CorsLayer::new()
@@ -121,6 +182,19 @@ async fn main() {
         .route("/s/{code}", get(short::redirect_short))
         .route("/v1/short/{code}/stats", get(short::short_stats))
         .route("/v1/news", get(news::get_news))
+        .route("/v1/auth/login", post(auth::login))
+        .route("/v1/auth/me", get(auth::me))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/contact", post(contact::submit_contact))
+        .route("/v1/contact/messages", get(contact::list_contact_messages))
+        .route(
+            "/v1/contact/messages/{id}",
+            delete(contact::delete_contact_message),
+        )
+        .route("/v1/secret", post(secret::create_secret))
+        .route("/v1/secret/{id}/meta", get(secret::secret_meta))
+        .route("/v1/secret/{id}/burn", post(secret::burn_secret))
+        .route("/v1/logs", get(logs::list_logs).delete(logs::clear_logs))
         .layer(RequestBodyLimitLayer::new(128 * 1024))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

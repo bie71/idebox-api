@@ -24,7 +24,6 @@ COPY --from=builder /app/target/release/idebox-api /usr/local/bin/idebox-api
 USER idebox
 EXPOSE 3100
 ENV PORT=3100 \
-    DB_PATH=/data/idebox.db \
     PUBLIC_BASE_URL=https://api.idebox.my.id
 
 ENTRYPOINT ["/usr/local/bin/idebox-api"]
