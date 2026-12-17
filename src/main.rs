@@ -359,7 +359,34 @@ async fn main() {
             "/v1/playground/posts",
             get(playground::list_posts).post(playground::create_post),
         )
-        .route("/v1/playground/posts/{id}", delete(playground::delete_post))
+        .route(
+            "/v1/playground/posts/{id}",
+            patch(playground::update_post_visibility).delete(playground::delete_post),
+        )
+        .route(
+            "/v1/playground/media/{id}",
+            get(playground::serve_private_media),
+        )
+        .route(
+            "/v1/playground/friends",
+            get(playground::list_friends),
+        )
+        .route(
+            "/v1/playground/friends/discover",
+            get(playground::discover_users),
+        )
+        .route(
+            "/v1/playground/friends/request",
+            post(playground::send_friend_request),
+        )
+        .route(
+            "/v1/playground/friends/{user_id}/accept",
+            post(playground::accept_friend_request),
+        )
+        .route(
+            "/v1/playground/friends/{user_id}",
+            delete(playground::remove_or_reject_friend),
+        )
         .route(
             "/v1/playground/posts/{id}/react",
             post(playground::toggle_reaction),

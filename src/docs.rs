@@ -1029,20 +1029,25 @@ systemctl restart idebox-api
    - Pengunjung tanpa login dapat membaca seluruh feed dan komentar secara publik (*read-only*).
    - Untuk membuat postingan, memberi reaction, atau berkomentar, pengguna wajib login menggunakan **akun Google** (`POST /v1/auth/google` via Google Identity Services).
    - Data akun user sosial disimpan terpisah di tabel `playground_users` & `playground_sessions` sehingga **terisolasi total** dari tabel `admin_users`.
-2. **Tiga Mode Postingan**
+2. **Tiga Mode Postingan + Gaya Teks**
    - **Teks:** Status teks biasa hingga 2.000 karakter.
-   - **Styled Text (ala Facebook):** Kartu status berwarna (maks 220 karakter) dengan 6 preset tema tervalidasi (`ocean`, `sunset`, `emerald`, `violet`, `midnight`, `coral`).
-   - **Foto / Gambar:** Upload gambar (JPG, PNG, WebP, GIF, maks 5 MB) melalui `POST /v1/playground/media/upload` yang langsung tersimpan ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID` atau fallback `GDRIVE_FOLDER_ID`). Saat post dihapus, file di Google Drive ikut dihapus.
-3. **Reaction & Komentar (Bisa Edit & Hapus)**
+   - **Styled Text (ala Facebook):** Kartu status berwarna (maks 220 karakter) dengan 6 preset tema (`ocean`, `sunset`, `emerald`, `violet`, `midnight`, `coral`), 5 gaya font (`classic`, `serif`, `mono`, `script`, `neon`), serta perataan teks (`center` / `left`).
+   - **Foto / Gambar:** Upload gambar (JPG, PNG, WebP, atau GIF, maks 5 MB) melalui `POST /v1/playground/media/upload` yang langsung tersimpan ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID` atau fallback `GDRIVE_FOLDER_ID`). Saat post dihapus, file di Google Drive ikut dihapus.
+3. **Privasi Postingan (`public` / `friends` / `private`) & Pertemanan Mutual**
+   - **Publik:** Terbaca oleh siapa saja termasuk pengunjung *read-only*.
+   - **Teman Mutual:** Hanya penulis dan pengguna yang saling terhubung sebagai teman mutual (request + accept) yang dapat melihat, memberi reaction, atau berkomentar.
+   - **Hanya Saya (`private`):** Hanya terlihat oleh pemilik postingan (dan moderasi Admin Dashboard). Gambar berstatus `private` **tidak dibuat publik** di Google Drive, diblokir di `/v1/media/{id}`, dan hanya dilayani lewat endpoint berhak akses khusus `GET /v1/playground/media/{id}`.
+   - Pemilik post juga dapat mengubah privasi postingan kapan saja lewat `PATCH /v1/playground/posts/{id}`.
+4. **Reaction & Komentar (Bisa Edit & Hapus)**
    - 5 tipe reaction (`like`, `love`, `haha`, `wow`, `fire`) — 1 user per post, dapat di-toggle atau diganti.
    - Komentar dapat ditambah (`POST`), **diedit inline** oleh penulisnya (`PATCH /v1/playground/comments/{id}` dengan penanda `(diedit)`), dan dihapus oleh penulis komentar atau pemilik post (`DELETE`).
-4. **Proteksi Anti-Spam & Anti-Injection**
-   - **Rate Limiting:** Pembatasan per `user_id` dan IP (cooldown post 20 detik / maks 10 per jam; cooldown komentar 5 detik / maks 30 per jam; cooldown edit 3 detik; upload maks 12 per jam & 20 gambar per hari).
+5. **Proteksi Anti-Spam & Anti-Injection**
+   - **Rate Limiting:** Pembatasan per `user_id` dan IP (cooldown post 20 detik / maks 10 per jam; cooldown komentar 5 detik / maks 30 per jam; cooldown edit 3 detik; permintaan teman maks 30 per jam; upload maks 12 per jam & 20 gambar per hari).
    - **Deteksi Duplikat:** Menolak teks post atau komentar yang persis sama dalam rentang waktu singkat.
-   - **Anti-Injection:** Seluruh teks disanitasi (`sanitize_plain_text`, menolak null-byte & kontrol karakter) dan dirender tanpa `v-html`; upload media memeriksa **magic bytes** file asli (menolak SVG/HTML); preset styled text divalidasi terhadap allowlist; `media_file_id` divalidasi kepemilikannya (anti-IDOR).
-5. **Monitoring & Moderasi di Admin Dashboard (`/_manage-data` → tab `Playground`)**
+   - **Anti-Injection:** Seluruh teks disanitasi (`sanitize_plain_text`, menolak null-byte & kontrol karakter) dan dirender tanpa `v-html`; upload media memeriksa **magic bytes** file asli (menolak SVG/HTML); preset tema, gaya font, perataan teks, dan privasi divalidasi terhadap allowlist; `media_file_id` divalidasi kepemilikannya (anti-IDOR).
+6. **Monitoring & Moderasi di Admin Dashboard (`/_manage-data` → tab `Playground`)**
    - Melihat daftar seluruh user Google yang login (foto profil, nama, email, status aktif/diblokir, jumlah post, like diterima/diberikan, jumlah komentar).
-   - Memfilter post berdasarkan user atau kata kunci, melihat **siapa saja yang memberi like/reaction** beserta foto profil & email-nya, melihat seluruh isi komentar, memblokir/mengaktifkan akun user, serta menghapus post/komentar.
+   - Memfilter post berdasarkan user atau kata kunci, melihat badge privasi (`public`/`friends`/`private`), **siapa saja yang memberi like/reaction** beserta foto profil & email-nya, melihat seluruh isi komentar, memblokir/mengaktifkan akun user, serta menghapus post/komentar.
 
 ### Endpoint API Playground (`api.idebox.my.id`)
 
@@ -1052,18 +1057,25 @@ systemctl restart idebox-api
 | `POST` | `/v1/auth/google` | Publik | Verifikasi `id_token` Google & terbitkan session token |
 | `GET` | `/v1/auth/google/me` | Google User | Info profil user yang sedang login |
 | `POST` | `/v1/auth/google/logout` | Google User | Hapus sesi login Google aktif |
-| `GET` | `/v1/playground/posts` | Publik | Daftar feed (cursor pagination, breakdown reaction) |
-| `POST` | `/v1/playground/media/upload` | Google User | Upload gambar (maks 5 MB, magic bytes check) ke Google Drive |
-| `POST` | `/v1/playground/posts` | Google User | Buat post baru (`text`, `styled_text`, `image`) |
+| `GET` | `/v1/playground/posts` | Publik / Auth | Daftar feed terfilter privasi (`filter=all\|friends\|mine`, cursor pagination) |
+| `POST` | `/v1/playground/media/upload` | Google User | Upload gambar (maks 5 MB, magic bytes check, opsi `visibility`) ke Google Drive |
+| `GET` | `/v1/playground/media/{id}` | Pemilik / Admin | Stream media `private` berhak akses khusus |
+| `POST` | `/v1/playground/posts` | Google User | Buat post baru (`text`, `styled_text` + font/align, `image`) dengan privasi |
+| `PATCH` | `/v1/playground/posts/{id}` | Pemilik Post | Ubah privasi post (`public` / `friends` / `private`) & sinkron izin media |
 | `DELETE` | `/v1/playground/posts/{id}` | Pemilik Post | Hapus post & file Google Drive terkait |
-| `POST` | `/v1/playground/posts/{id}/react` | Google User | Toggle / ganti reaction pada post |
-| `GET` | `/v1/playground/posts/{id}/comments` | Publik | Daftar komentar pada suatu post |
-| `POST` | `/v1/playground/posts/{id}/comments` | Google User | Tambah komentar baru |
+| `GET` | `/v1/playground/friends` | Google User | Daftar teman mutual, permintaan masuk & keluar |
+| `GET` | `/v1/playground/friends/discover` | Google User | Cari pengguna Playground untuk diajak berteman |
+| `POST` | `/v1/playground/friends/request` | Google User | Kirim permintaan teman mutual |
+| `POST` | `/v1/playground/friends/{user_id}/accept` | Google User | Terima permintaan teman masuk |
+| `DELETE` | `/v1/playground/friends/{user_id}` | Google User | Tolak, batalkan permintaan, atau putus pertemanan |
+| `POST` | `/v1/playground/posts/{id}/react` | Google User | Toggle / ganti reaction pada post (cek visibilitas) |
+| `GET` | `/v1/playground/posts/{id}/comments` | Publik / Auth | Daftar komentar pada suatu post (cek visibilitas) |
+| `POST` | `/v1/playground/posts/{id}/comments` | Google User | Tambah komentar baru (cek visibilitas) |
 | `PATCH` | `/v1/playground/comments/{id}` | Pemilik Komentar | Perbarui isi komentar |
 | `DELETE` | `/v1/playground/comments/{id}` | Pemilik Komentar / Post | Hapus komentar |
 | `GET` | `/v1/playground/admin/users` | Admin | Daftar user Google + statistik aktivitas |
 | `PATCH` | `/v1/playground/admin/users/{id}` | Admin | Ubah status user (`active` / `banned`) |
-| `GET` | `/v1/playground/admin/posts` | Admin | Daftar post lengkap + daftar user yang react & komentar |
+| `GET` | `/v1/playground/admin/posts` | Admin | Daftar post lengkap + badge privasi + daftar user yang react & komentar |
 | `DELETE` | `/v1/playground/admin/posts/{id}` | Admin | Moderasi hapus post |
 | `DELETE` | `/v1/playground/admin/comments/{id}` | Admin | Moderasi hapus komentar |"#,
         },

@@ -803,11 +803,35 @@ pub async fn serve_media(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    let media_vis: Option<String> =
+        sqlx::query_scalar("SELECT visibility FROM playground_media WHERE drive_file_id = $1")
+            .bind(&file_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+
+    if media_vis.as_deref() == Some("private") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    stream_drive_file_response(&state, &file_id, "public, max-age=86400").await
+}
+
+pub(crate) async fn stream_drive_file_response(
+    state: &AppState,
+    file_id: &str,
+    cache_control: &'static str,
+) -> Result<Response, StatusCode> {
+    if !valid_drive_id(file_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
     let Some(cfg) = state.drive_config.as_ref() else {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
 
-    let token = get_access_token(&state)
+    let token = get_access_token(state)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
@@ -889,7 +913,7 @@ pub async fn serve_media(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::CACHE_CONTROL, cache_control)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(
             header::CONTENT_SECURITY_POLICY,
@@ -911,6 +935,7 @@ pub(crate) async fn upload_bytes_to_drive(
     mime: &str,
     bytes: Vec<u8>,
     folder_id: Option<&str>,
+    make_public: bool,
 ) -> Result<String, (StatusCode, String)> {
     let token = get_access_token(state)
         .await
@@ -984,18 +1009,51 @@ pub(crate) async fn upload_bytes_to_drive(
         (StatusCode::BAD_GATEWAY, "Respon upload Google Drive tidak valid.".to_string())
     })?;
 
-    let perm_url = format!("https://www.googleapis.com/drive/v3/files/{}/permissions", created.id);
-    if let Err(e) = client
-        .post(&perm_url)
-        .bearer_auth(&token)
-        .json(&serde_json::json!({ "role": "reader", "type": "anyone" }))
-        .send()
-        .await
-    {
-        tracing::warn!("failed to set public permission for {}: {e}", created.id);
+    if make_public {
+        let perm_url = format!("https://www.googleapis.com/drive/v3/files/{}/permissions", created.id);
+        if let Err(e) = client
+            .post(&perm_url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "role": "reader", "type": "anyone" }))
+            .send()
+            .await
+        {
+            tracing::warn!("failed to set public permission for {}: {e}", created.id);
+        }
     }
 
     Ok(created.id)
+}
+
+pub(crate) async fn sync_drive_anyone_permission(
+    state: &AppState,
+    file_id: &str,
+    make_public: bool,
+) {
+    if !valid_drive_id(file_id) {
+        return;
+    }
+    let Ok(token) = get_access_token(state).await else {
+        return;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return;
+    };
+    if make_public {
+        let perm_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}/permissions");
+        let _ = client
+            .post(&perm_url)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "role": "reader", "type": "anyone" }))
+            .send()
+            .await;
+    } else {
+        let perm_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}/permissions/anyoneWithLink");
+        let _ = client.delete(&perm_url).bearer_auth(&token).send().await;
+    }
 }
 
 pub(crate) async fn delete_drive_file_best_effort(state: &AppState, file_id: &str) {

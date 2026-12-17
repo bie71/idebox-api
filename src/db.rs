@@ -137,8 +137,10 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             mime_type TEXT NOT NULL,
             size_bytes BIGINT NOT NULL,
             attached_post_id INTEGER,
+            visibility TEXT NOT NULL DEFAULT 'public',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
+        "ALTER TABLE playground_media ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'public'",
         "CREATE INDEX IF NOT EXISTS idx_playground_media_user_created
             ON playground_media(user_id, created_at DESC)",
         "CREATE TABLE IF NOT EXISTS playground_posts (
@@ -147,13 +149,34 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             post_type TEXT NOT NULL,
             content_text TEXT NOT NULL DEFAULT '',
             style_preset TEXT NOT NULL DEFAULT '',
+            text_style TEXT NOT NULL DEFAULT 'classic',
+            text_align TEXT NOT NULL DEFAULT 'center',
+            visibility TEXT NOT NULL DEFAULT 'public',
             media_file_id TEXT NOT NULL DEFAULT '',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
+        "ALTER TABLE playground_posts ADD COLUMN IF NOT EXISTS text_style TEXT NOT NULL DEFAULT 'classic'",
+        "ALTER TABLE playground_posts ADD COLUMN IF NOT EXISTS text_align TEXT NOT NULL DEFAULT 'center'",
+        "ALTER TABLE playground_posts ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'public'",
         "CREATE INDEX IF NOT EXISTS idx_playground_posts_created
             ON playground_posts(created_at DESC, id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_playground_posts_user_created
             ON playground_posts(user_id, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_playground_posts_visibility_id
+            ON playground_posts(visibility, id DESC)",
+        "CREATE TABLE IF NOT EXISTS playground_friendships (
+            id SERIAL PRIMARY KEY,
+            requester_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            addressee_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CHECK (requester_id <> addressee_id)
+        )",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_playground_friendships_pair
+            ON playground_friendships(LEAST(requester_id, addressee_id), GREATEST(requester_id, addressee_id))",
+        "CREATE INDEX IF NOT EXISTS idx_playground_friendships_users
+            ON playground_friendships(requester_id, addressee_id, status)",
         "CREATE TABLE IF NOT EXISTS playground_reactions (
             post_id INTEGER NOT NULL REFERENCES playground_posts(id) ON DELETE CASCADE,
             user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,

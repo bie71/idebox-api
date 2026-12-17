@@ -33,6 +33,10 @@ const ALLOWED_STYLE_PRESETS: &[&str] = &[
     "coral",
 ];
 
+const ALLOWED_TEXT_STYLES: &[&str] = &["classic", "serif", "mono", "script", "neon"];
+const ALLOWED_TEXT_ALIGNS: &[&str] = &["center", "left"];
+const ALLOWED_VISIBILITIES: &[&str] = &["public", "friends", "private"];
+
 const ALLOWED_REACTIONS: &[&str] = &["like", "love", "haha", "wow", "fire"];
 
 pub type PlaygroundRateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
@@ -90,6 +94,7 @@ pub struct UploadPlaygroundMediaResponse {
     pub file_id: String,
     pub mime_type: String,
     pub size_bytes: usize,
+    pub visibility: String,
     pub url: String,
 }
 
@@ -98,6 +103,7 @@ pub struct ListPostsQuery {
     pub cursor: Option<i32>,
     pub limit: Option<i64>,
     pub user_id: Option<i32>,
+    pub filter: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -108,7 +114,18 @@ pub struct CreatePostRequest {
     #[serde(default)]
     pub style_preset: String,
     #[serde(default)]
+    pub text_style: String,
+    #[serde(default)]
+    pub text_align: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
     pub media_file_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdatePostVisibilityRequest {
+    pub visibility: String,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +165,9 @@ pub struct PublicPostItem {
     pub post_type: String,
     pub content_text: String,
     pub style_preset: String,
+    pub text_style: String,
+    pub text_align: String,
+    pub visibility: String,
     pub media_file_id: String,
     pub media_url: Option<String>,
     pub created_at: String,
@@ -156,7 +176,41 @@ pub struct PublicPostItem {
     pub reactions_breakdown: ReactionBreakdown,
     pub comments_count: i64,
     pub viewer_reaction: Option<String>,
+    pub can_edit: bool,
     pub can_delete: bool,
+}
+
+#[derive(Serialize)]
+pub struct FriendUserItem {
+    pub id: i32,
+    pub name: String,
+    pub avatar_url: String,
+    pub relationship: String,
+    pub since: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct FriendsListResponse {
+    pub friends: Vec<FriendUserItem>,
+    pub incoming_requests: Vec<FriendUserItem>,
+    pub outgoing_requests: Vec<FriendUserItem>,
+}
+
+#[derive(Deserialize)]
+pub struct DiscoverUsersQuery {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct DiscoverUsersResponse {
+    pub count: usize,
+    pub items: Vec<FriendUserItem>,
+}
+
+#[derive(Deserialize)]
+pub struct FriendRequestPayload {
+    pub user_id: i32,
 }
 
 #[derive(Serialize)]
@@ -266,6 +320,9 @@ pub struct AdminPlaygroundPostItem {
     pub post_type: String,
     pub content_text: String,
     pub style_preset: String,
+    pub text_style: String,
+    pub text_align: String,
+    pub visibility: String,
     pub media_file_id: String,
     pub media_url: Option<String>,
     pub created_at: String,
@@ -291,6 +348,95 @@ fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ApiError>) {
             error: msg.to_string(),
         }),
     )
+}
+
+fn normalize_visibility(raw: &str) -> Option<&'static str> {
+    let v = raw.trim().to_lowercase();
+    if v.is_empty() {
+        return Some("public");
+    }
+    ALLOWED_VISIBILITIES
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == v)
+}
+
+fn normalize_text_style(raw: &str) -> Option<&'static str> {
+    let v = raw.trim().to_lowercase();
+    if v.is_empty() {
+        return Some("classic");
+    }
+    ALLOWED_TEXT_STYLES
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == v)
+}
+
+fn normalize_text_align(raw: &str) -> Option<&'static str> {
+    let v = raw.trim().to_lowercase();
+    if v.is_empty() {
+        return Some("center");
+    }
+    ALLOWED_TEXT_ALIGNS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == v)
+}
+
+fn build_playground_media_url(
+    base_url: &str,
+    media_file_id: &str,
+    visibility: &str,
+) -> Option<String> {
+    if media_file_id.is_empty() {
+        None
+    } else if visibility == "private" {
+        Some(format!("{base_url}/v1/playground/media/{media_file_id}"))
+    } else {
+        Some(format!("{base_url}/v1/media/{media_file_id}"))
+    }
+}
+
+async fn are_mutual_friends(pool: &PgPool, user_a: i32, user_b: i32) -> bool {
+    if user_a == user_b {
+        return true;
+    }
+    let (low, high) = if user_a < user_b {
+        (user_a, user_b)
+    } else {
+        (user_b, user_a)
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+            SELECT 1 FROM playground_friendships
+            WHERE status = 'accepted'
+              AND LEAST(requester_id, addressee_id) = $1
+              AND GREATEST(requester_id, addressee_id) = $2
+        )",
+    )
+    .bind(low)
+    .bind(high)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
+async fn can_view_post(
+    pool: &PgPool,
+    author_id: i32,
+    visibility: &str,
+    viewer_id: Option<i32>,
+) -> bool {
+    match visibility {
+        "public" => true,
+        "private" => viewer_id == Some(author_id),
+        "friends" => match viewer_id {
+            Some(vid) if vid == author_id => true,
+            Some(vid) => are_mutual_friends(pool, author_id, vid).await,
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 fn extract_client_ip(headers: &HeaderMap) -> String {
@@ -734,26 +880,38 @@ pub async fn upload_playground_media(
     }
 
     let mut file_bytes: Option<Vec<u8>> = None;
+    let mut raw_visibility: Option<String> = None;
     while let Some(mut field) = multipart.next_field().await.map_err(|_| {
         err(StatusCode::BAD_REQUEST, "Gagal membaca data multipart upload.")
     })? {
-        if field.name() == Some("file") {
-            let mut buf = Vec::new();
-            while let Some(chunk) = field.chunk().await.map_err(|_| {
-                err(StatusCode::BAD_REQUEST, "Gagal membaca stream file gambar.")
-            })? {
-                if buf.len() + chunk.len() > MAX_IMAGE_BYTES {
-                    return Err(err(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "Ukuran gambar maksimal 5 MB.",
-                    ));
+        match field.name() {
+            Some("visibility") => {
+                if let Ok(val) = field.text().await {
+                    raw_visibility = Some(val);
                 }
-                buf.extend_from_slice(&chunk);
             }
-            file_bytes = Some(buf);
-            break;
+            Some("file") => {
+                let mut buf = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(|_| {
+                    err(StatusCode::BAD_REQUEST, "Gagal membaca stream file gambar.")
+                })? {
+                    if buf.len() + chunk.len() > MAX_IMAGE_BYTES {
+                        return Err(err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "Ukuran gambar maksimal 5 MB.",
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                file_bytes = Some(buf);
+            }
+            _ => {}
         }
     }
+
+    let visibility = normalize_visibility(raw_visibility.as_deref().unwrap_or("public"))
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Nilai privasi media tidak valid."))?;
+    let make_public = visibility != "private";
 
     let bytes = file_bytes.ok_or_else(|| {
         err(
@@ -784,19 +942,26 @@ pub async fn upload_playground_media(
         .as_deref()
         .or(cfg.folder_id.as_deref());
 
-    let drive_file_id =
-        crate::media::upload_bytes_to_drive(&state, &filename, mime_type, bytes, target_folder)
-            .await
-            .map_err(|(code, msg)| err(code, &msg))?;
+    let drive_file_id = crate::media::upload_bytes_to_drive(
+        &state,
+        &filename,
+        mime_type,
+        bytes,
+        target_folder,
+        make_public,
+    )
+    .await
+    .map_err(|(code, msg)| err(code, &msg))?;
 
     if let Err(e) = sqlx::query(
-        "INSERT INTO playground_media (drive_file_id, user_id, mime_type, size_bytes)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO playground_media (drive_file_id, user_id, mime_type, size_bytes, visibility)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(&drive_file_id)
     .bind(user.id)
     .bind(mime_type)
     .bind(size_bytes as i64)
+    .bind(visibility)
     .execute(&state.db)
     .await
     {
@@ -813,21 +978,19 @@ pub async fn upload_playground_media(
         "playground.media.uploaded",
         &user.email,
         &ip,
-        &format!("Upload gambar {drive_file_id} ({size_bytes} bytes)"),
+        &format!("Upload gambar {drive_file_id} ({size_bytes} bytes, {visibility})"),
     )
     .await;
 
-    let url = format!(
-        "{}/v1/media/{}",
-        state.public_base_url.trim_end_matches('/'),
-        drive_file_id
-    );
+    let base_url = state.public_base_url.trim_end_matches('/');
+    let url = build_playground_media_url(base_url, &drive_file_id, visibility).unwrap_or_default();
     Ok((
         StatusCode::CREATED,
         Json(UploadPlaygroundMediaResponse {
             file_id: drive_file_id,
             mime_type: mime_type.to_string(),
             size_bytes,
+            visibility: visibility.to_string(),
             url,
         }),
     ))
@@ -880,9 +1043,28 @@ pub async fn list_posts(
     let viewer = verify_playground_user(&state, &headers).await;
     let viewer_id = viewer.as_ref().map(|u| u.id);
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let filter = query
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| "all".to_string());
+
+    if !matches!(filter.as_str(), "all" | "friends" | "mine") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    if matches!(filter.as_str(), "friends" | "mine") && viewer_id.is_none() {
+        return Ok(Json(ListPostsResponse {
+            count: 0,
+            next_cursor: None,
+            items: Vec::new(),
+        }));
+    }
 
     let rows = sqlx::query(
-        "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset, p.media_file_id, p.created_at,
+        "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset,
+                p.text_style, p.text_align, p.visibility, p.media_file_id, p.created_at,
                 u.name AS author_name, u.avatar_url AS author_avatar_url,
                 (SELECT COUNT(*)::bigint FROM playground_comments c WHERE c.post_id = p.id) AS comments_count
          FROM playground_posts p
@@ -890,11 +1072,42 @@ pub async fn list_posts(
          WHERE u.status = 'active'
            AND ($1::int IS NULL OR p.id < $1)
            AND ($2::int IS NULL OR p.user_id = $2)
+           AND (
+             p.visibility = 'public'
+             OR ($3::int IS NOT NULL AND p.user_id = $3)
+             OR (
+               $3::int IS NOT NULL
+               AND p.visibility = 'friends'
+               AND EXISTS (
+                 SELECT 1 FROM playground_friendships f
+                 WHERE f.status = 'accepted'
+                   AND LEAST(f.requester_id, f.addressee_id) = LEAST($3::int, p.user_id)
+                   AND GREATEST(f.requester_id, f.addressee_id) = GREATEST($3::int, p.user_id)
+               )
+             )
+           )
+           AND (
+             $4 = 'all'
+             OR ($4 = 'mine' AND $3::int IS NOT NULL AND p.user_id = $3)
+             OR (
+               $4 = 'friends' AND $3::int IS NOT NULL AND (
+                 p.user_id = $3
+                 OR EXISTS (
+                   SELECT 1 FROM playground_friendships f
+                   WHERE f.status = 'accepted'
+                     AND LEAST(f.requester_id, f.addressee_id) = LEAST($3::int, p.user_id)
+                     AND GREATEST(f.requester_id, f.addressee_id) = GREATEST($3::int, p.user_id)
+                 )
+               )
+             )
+           )
          ORDER BY p.id DESC
-         LIMIT $3",
+         LIMIT $5",
     )
     .bind(query.cursor)
     .bind(query.user_id)
+    .bind(viewer_id)
+    .bind(&filter)
     .bind(limit)
     .fetch_all(&state.db)
     .await
@@ -934,21 +1147,28 @@ pub async fn list_posts(
     for r in rows {
         let id: i32 = r.try_get("id").unwrap_or(0);
         let author_id: i32 = r.try_get("user_id").unwrap_or(0);
+        let visibility: String = r
+            .try_get("visibility")
+            .unwrap_or_else(|_| "public".to_string());
         let media_file_id: String = r.try_get("media_file_id").unwrap_or_default();
-        let media_url = if media_file_id.is_empty() {
-            None
-        } else {
-            Some(format!("{base_url}/v1/media/{media_file_id}"))
-        };
+        let media_url = build_playground_media_url(base_url, &media_file_id, &visibility);
         let created_at: DateTime<Utc> = r.try_get("created_at").unwrap_or_else(|_| Utc::now());
         let (reactions_count, reactions_breakdown) =
             breakdowns.get(&id).cloned().unwrap_or_default();
+        let is_owner = viewer_id == Some(author_id);
 
         items.push(PublicPostItem {
             id,
             post_type: r.try_get("post_type").unwrap_or_default(),
             content_text: r.try_get("content_text").unwrap_or_default(),
             style_preset: r.try_get("style_preset").unwrap_or_default(),
+            text_style: r
+                .try_get("text_style")
+                .unwrap_or_else(|_| "classic".to_string()),
+            text_align: r
+                .try_get("text_align")
+                .unwrap_or_else(|_| "center".to_string()),
+            visibility,
             media_file_id,
             media_url,
             created_at: created_at.to_rfc3339(),
@@ -961,7 +1181,8 @@ pub async fn list_posts(
             reactions_breakdown,
             comments_count: r.try_get("comments_count").unwrap_or(0),
             viewer_reaction: viewer_reactions.get(&id).cloned(),
-            can_delete: viewer_id == Some(author_id),
+            can_edit: is_owner,
+            can_delete: is_owner,
         });
     }
 
@@ -1014,60 +1235,88 @@ pub async fn create_post(
         return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
     }
 
-    let post_type = payload.post_type.trim().to_lowercase();
-    let (content_text, style_preset, media_file_id) = match post_type.as_str() {
-        "text" => {
-            let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, false)
-                .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
-            (text, String::new(), String::new())
-        }
-        "styled_text" => {
-            let text = sanitize_plain_text(&payload.content_text, MAX_STYLED_TEXT_CHARS, false)
-                .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
-            let preset = payload.style_preset.trim().to_lowercase();
-            if !ALLOWED_STYLE_PRESETS.contains(&preset.as_str()) {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    "Preset background styled text tidak valid.",
-                ));
-            }
-            (text, preset, String::new())
-        }
-        "image" => {
-            let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, true)
-                .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
-            let fid = payload.media_file_id.trim().to_string();
-            if !crate::media::valid_drive_id(&fid) {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    "ID media gambar tidak valid.",
-                ));
-            }
-            let owned = sqlx::query(
-                "SELECT id FROM playground_media
-                 WHERE drive_file_id = $1 AND user_id = $2 AND attached_post_id IS NULL",
-            )
-            .bind(&fid)
-            .bind(user.id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memverifikasi media."))?;
+    let visibility = normalize_visibility(&payload.visibility)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Privasi postingan harus 'public', 'friends', atau 'private'."))?
+        .to_string();
 
-            if owned.is_none() {
+    let post_type = payload.post_type.trim().to_lowercase();
+    let (content_text, style_preset, text_style, text_align, media_file_id, uploaded_media_vis) =
+        match post_type.as_str() {
+            "text" => {
+                let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, false)
+                    .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+                (
+                    text,
+                    String::new(),
+                    "classic".to_string(),
+                    "center".to_string(),
+                    String::new(),
+                    None,
+                )
+            }
+            "styled_text" => {
+                let text = sanitize_plain_text(&payload.content_text, MAX_STYLED_TEXT_CHARS, false)
+                    .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+                let preset = payload.style_preset.trim().to_lowercase();
+                if !ALLOWED_STYLE_PRESETS.contains(&preset.as_str()) {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "Preset background styled text tidak valid.",
+                    ));
+                }
+                let tstyle = normalize_text_style(&payload.text_style)
+                    .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Gaya font tidak valid."))?
+                    .to_string();
+                let talign = normalize_text_align(&payload.text_align)
+                    .ok_or_else(|| err(StatusCode::BAD_REQUEST, "Perataan teks tidak valid."))?
+                    .to_string();
+                (text, preset, tstyle, talign, String::new(), None)
+            }
+            "image" => {
+                let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, true)
+                    .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+                let fid = payload.media_file_id.trim().to_string();
+                if !crate::media::valid_drive_id(&fid) {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "ID media gambar tidak valid.",
+                    ));
+                }
+                let owned = sqlx::query(
+                    "SELECT id, visibility FROM playground_media
+                     WHERE drive_file_id = $1 AND user_id = $2 AND attached_post_id IS NULL",
+                )
+                .bind(&fid)
+                .bind(user.id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memverifikasi media."))?;
+
+                let Some(media_row) = owned else {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "Media gambar tidak ditemukan atau bukan milik Anda.",
+                    ));
+                };
+                let media_vis: String = media_row
+                    .try_get("visibility")
+                    .unwrap_or_else(|_| "public".to_string());
+                (
+                    text,
+                    String::new(),
+                    "classic".to_string(),
+                    "center".to_string(),
+                    fid,
+                    Some(media_vis),
+                )
+            }
+            _ => {
                 return Err(err(
                     StatusCode::BAD_REQUEST,
-                    "Media gambar tidak ditemukan atau bukan milik Anda.",
+                    "Tipe post harus 'text', 'styled_text', atau 'image'.",
                 ));
             }
-            (text, String::new(), fid)
-        }
-        _ => {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "Tipe post harus 'text', 'styled_text', atau 'image'.",
-            ));
-        }
-    };
+        };
 
     if !content_text.is_empty() {
         let is_duplicate: bool = sqlx::query_scalar(
@@ -1093,14 +1342,18 @@ pub async fn create_post(
     }
 
     let row = sqlx::query(
-        "INSERT INTO playground_posts (user_id, post_type, content_text, style_preset, media_file_id)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO playground_posts
+            (user_id, post_type, content_text, style_preset, text_style, text_align, visibility, media_file_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING id, created_at",
     )
     .bind(user.id)
     .bind(&post_type)
     .bind(&content_text)
     .bind(&style_preset)
+    .bind(&text_style)
+    .bind(&text_align)
+    .bind(&visibility)
     .bind(&media_file_id)
     .fetch_one(&state.db)
     .await
@@ -1114,23 +1367,26 @@ pub async fn create_post(
 
     if !media_file_id.is_empty() {
         let _ = sqlx::query(
-            "UPDATE playground_media SET attached_post_id = $1 WHERE drive_file_id = $2",
+            "UPDATE playground_media SET attached_post_id = $1, visibility = $2 WHERE drive_file_id = $3",
         )
         .bind(post_id)
+        .bind(&visibility)
         .bind(&media_file_id)
         .execute(&state.db)
         .await;
+
+        if let Some(prev_vis) = uploaded_media_vis {
+            let was_private = prev_vis == "private";
+            let is_private = visibility == "private";
+            if was_private != is_private {
+                crate::media::sync_drive_anyone_permission(&state, &media_file_id, !is_private)
+                    .await;
+            }
+        }
     }
 
-    let media_url = if media_file_id.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{}/v1/media/{}",
-            state.public_base_url.trim_end_matches('/'),
-            media_file_id
-        ))
-    };
+    let base_url = state.public_base_url.trim_end_matches('/');
+    let media_url = build_playground_media_url(base_url, &media_file_id, &visibility);
 
     Ok((
         StatusCode::CREATED,
@@ -1139,6 +1395,9 @@ pub async fn create_post(
             post_type,
             content_text,
             style_preset,
+            text_style,
+            text_align,
+            visibility,
             media_file_id,
             media_url,
             created_at: created_at.to_rfc3339(),
@@ -1151,6 +1410,7 @@ pub async fn create_post(
             reactions_breakdown: ReactionBreakdown::default(),
             comments_count: 0,
             viewer_reaction: None,
+            can_edit: true,
             can_delete: true,
         }),
     ))
@@ -1201,6 +1461,153 @@ pub async fn delete_post(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Serialize)]
+pub struct UpdatePostVisibilityResponse {
+    pub ok: bool,
+    pub post_id: i32,
+    pub visibility: String,
+    pub media_url: Option<String>,
+}
+
+pub async fn update_post_visibility(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(post_id): Path<i32>,
+    Json(payload): Json<UpdatePostVisibilityRequest>,
+) -> Result<Json<UpdatePostVisibilityResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("post-vis:user:{}", user.id),
+        Duration::from_secs(300),
+        30,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let new_visibility = normalize_visibility(&payload.visibility).ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "Privasi postingan harus 'public', 'friends', atau 'private'.",
+        )
+    })?;
+
+    let row = sqlx::query(
+        "SELECT user_id, visibility, media_file_id FROM playground_posts WHERE id = $1",
+    )
+    .bind(post_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membaca postingan."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Postingan tidak ditemukan."));
+    };
+
+    let owner_id: i32 = row.try_get("user_id").unwrap_or(0);
+    if owner_id != user.id {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Anda hanya dapat mengubah privasi postingan Anda sendiri.",
+        ));
+    }
+
+    let old_visibility: String = row
+        .try_get("visibility")
+        .unwrap_or_else(|_| "public".to_string());
+    let media_file_id: String = row.try_get("media_file_id").unwrap_or_default();
+
+    if old_visibility != new_visibility {
+        sqlx::query("UPDATE playground_posts SET visibility = $1 WHERE id = $2")
+            .bind(new_visibility)
+            .bind(post_id)
+            .execute(&state.db)
+            .await
+            .map_err(|_| {
+                err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Gagal memperbarui privasi postingan.",
+                )
+            })?;
+
+        if !media_file_id.is_empty() {
+            let _ = sqlx::query(
+                "UPDATE playground_media SET visibility = $1 WHERE drive_file_id = $2",
+            )
+            .bind(new_visibility)
+            .bind(&media_file_id)
+            .execute(&state.db)
+            .await;
+
+            let was_private = old_visibility == "private";
+            let is_private = new_visibility == "private";
+            if was_private != is_private {
+                crate::media::sync_drive_anyone_permission(&state, &media_file_id, !is_private)
+                    .await;
+            }
+        }
+    }
+
+    let base_url = state.public_base_url.trim_end_matches('/');
+    let media_url = build_playground_media_url(base_url, &media_file_id, new_visibility);
+
+    Ok(Json(UpdatePostVisibilityResponse {
+        ok: true,
+        post_id,
+        visibility: new_visibility.to_string(),
+        media_url,
+    }))
+}
+
+pub async fn serve_private_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<axum::response::Response, StatusCode> {
+    if !crate::media::valid_drive_id(&id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let viewer = verify_playground_user(&state, &headers).await;
+    let is_admin = crate::auth::verify_admin_request(&state, &headers)
+        .await
+        .is_some();
+
+    if viewer.is_none() && !is_admin {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let row = sqlx::query("SELECT user_id, visibility FROM playground_media WHERE drive_file_id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let Some(row) = row else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    let owner_id: i32 = row.try_get("user_id").unwrap_or(0);
+    let visibility: String = row
+        .try_get("visibility")
+        .unwrap_or_else(|_| "public".to_string());
+
+    if !is_admin {
+        let viewer_id = viewer.as_ref().map(|u| u.id);
+        if !can_view_post(&state.db, owner_id, &visibility, viewer_id).await {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
+    crate::media::stream_drive_file_response(&state, &id, "private, no-store").await
+}
+
 pub async fn toggle_reaction(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1231,14 +1638,30 @@ pub async fn toggle_reaction(
         return Err(err(StatusCode::BAD_REQUEST, "Tipe reaction tidak valid."));
     }
 
-    let post_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM playground_posts WHERE id = $1)")
-            .bind(post_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(false);
-    if !post_exists {
+    let post_row = sqlx::query(
+        "SELECT p.user_id, p.visibility
+         FROM playground_posts p
+         JOIN playground_users u ON u.id = p.user_id
+         WHERE p.id = $1 AND u.status = 'active'",
+    )
+    .bind(post_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa postingan."))?;
+
+    let Some(post_row) = post_row else {
         return Err(err(StatusCode::NOT_FOUND, "Postingan tidak ditemukan."));
+    };
+
+    let author_id: i32 = post_row.try_get("user_id").unwrap_or(0);
+    let visibility: String = post_row
+        .try_get("visibility")
+        .unwrap_or_else(|_| "public".to_string());
+    if !can_view_post(&state.db, author_id, &visibility, Some(user.id)).await {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Anda tidak memiliki izin melihat postingan ini.",
+        ));
     }
 
     let existing: Option<String> = sqlx::query_scalar(
@@ -1295,16 +1718,28 @@ pub async fn list_comments(
     let viewer = verify_playground_user(&state, &headers).await;
     let viewer_id = viewer.as_ref().map(|u| u.id);
 
-    let post_owner_id: Option<i32> =
-        sqlx::query_scalar("SELECT user_id FROM playground_posts WHERE id = $1")
-            .bind(post_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let post_row = sqlx::query(
+        "SELECT p.user_id, p.visibility
+         FROM playground_posts p
+         JOIN playground_users u ON u.id = p.user_id
+         WHERE p.id = $1 AND u.status = 'active'",
+    )
+    .bind(post_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let Some(post_owner_id) = post_owner_id else {
+    let Some(post_row) = post_row else {
         return Err(StatusCode::NOT_FOUND);
     };
+
+    let post_owner_id: i32 = post_row.try_get("user_id").unwrap_or(0);
+    let visibility: String = post_row
+        .try_get("visibility")
+        .unwrap_or_else(|_| "public".to_string());
+    if !can_view_post(&state.db, post_owner_id, &visibility, viewer_id).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     let rows = sqlx::query(
         "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at, c.updated_at,
@@ -1375,14 +1810,30 @@ pub async fn create_comment(
         return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
     }
 
-    let post_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM playground_posts WHERE id = $1)")
-            .bind(post_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(false);
-    if !post_exists {
+    let post_row = sqlx::query(
+        "SELECT p.user_id, p.visibility
+         FROM playground_posts p
+         JOIN playground_users u ON u.id = p.user_id
+         WHERE p.id = $1 AND u.status = 'active'",
+    )
+    .bind(post_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa postingan."))?;
+
+    let Some(post_row) = post_row else {
         return Err(err(StatusCode::NOT_FOUND, "Postingan tidak ditemukan."));
+    };
+
+    let author_id: i32 = post_row.try_get("user_id").unwrap_or(0);
+    let visibility: String = post_row
+        .try_get("visibility")
+        .unwrap_or_else(|_| "public".to_string());
+    if !can_view_post(&state.db, author_id, &visibility, Some(user.id)).await {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Anda tidak memiliki izin mengomentari postingan ini.",
+        ));
     }
 
     let content_text = sanitize_plain_text(&payload.content_text, MAX_COMMENT_CHARS, false)
@@ -1722,7 +2173,8 @@ pub async fn admin_list_posts(
         .map(|s| format!("%{s}%"));
 
     let rows = sqlx::query(
-        "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset, p.media_file_id, p.created_at,
+        "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset,
+                p.text_style, p.text_align, p.visibility, p.media_file_id, p.created_at,
                 u.name AS author_name, u.email AS author_email, u.avatar_url AS author_avatar_url, u.status AS author_status
          FROM playground_posts p
          JOIN playground_users u ON u.id = p.user_id
@@ -1821,12 +2273,11 @@ pub async fn admin_list_posts(
     let mut items = Vec::with_capacity(rows.len());
     for r in rows {
         let id: i32 = r.try_get("id").unwrap_or(0);
+        let visibility: String = r
+            .try_get("visibility")
+            .unwrap_or_else(|_| "public".to_string());
         let media_file_id: String = r.try_get("media_file_id").unwrap_or_default();
-        let media_url = if media_file_id.is_empty() {
-            None
-        } else {
-            Some(format!("{base_url}/v1/media/{media_file_id}"))
-        };
+        let media_url = build_playground_media_url(base_url, &media_file_id, &visibility);
         let created_at: DateTime<Utc> = r.try_get("created_at").unwrap_or_else(|_| Utc::now());
         let (reactions_count, reactions_breakdown) =
             breakdowns.get(&id).cloned().unwrap_or_default();
@@ -1839,6 +2290,13 @@ pub async fn admin_list_posts(
             post_type: r.try_get("post_type").unwrap_or_default(),
             content_text: r.try_get("content_text").unwrap_or_default(),
             style_preset: r.try_get("style_preset").unwrap_or_default(),
+            text_style: r
+                .try_get("text_style")
+                .unwrap_or_else(|_| "classic".to_string()),
+            text_align: r
+                .try_get("text_align")
+                .unwrap_or_else(|_| "center".to_string()),
+            visibility,
             media_file_id,
             media_url,
             created_at: created_at.to_rfc3339(),
@@ -1949,6 +2407,327 @@ pub async fn admin_delete_comment(
     StatusCode::NO_CONTENT
 }
 
+// --- Mutual Friendship Handlers ---
+
+pub async fn list_friends(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<FriendsListResponse>, StatusCode> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    let rows = sqlx::query(
+        "SELECT f.requester_id, f.addressee_id, f.status, f.updated_at,
+                u.id AS peer_id, u.name AS peer_name, u.avatar_url AS peer_avatar_url
+         FROM playground_friendships f
+         JOIN playground_users u
+           ON u.id = CASE WHEN f.requester_id = $1 THEN f.addressee_id ELSE f.requester_id END
+         WHERE (f.requester_id = $1 OR f.addressee_id = $1)
+           AND u.status = 'active'
+         ORDER BY f.updated_at DESC, u.name ASC",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut friends = Vec::new();
+    let mut incoming_requests = Vec::new();
+    let mut outgoing_requests = Vec::new();
+
+    for r in rows {
+        let requester_id: i32 = r.try_get("requester_id").unwrap_or(0);
+        let status: String = r.try_get("status").unwrap_or_default();
+        let updated_at: DateTime<Utc> = r.try_get("updated_at").unwrap_or_else(|_| Utc::now());
+        let peer_id: i32 = r.try_get("peer_id").unwrap_or(0);
+        let name: String = r.try_get("peer_name").unwrap_or_default();
+        let avatar_url: String = r.try_get("peer_avatar_url").unwrap_or_default();
+
+        if status == "accepted" {
+            friends.push(FriendUserItem {
+                id: peer_id,
+                name,
+                avatar_url,
+                relationship: "friends".to_string(),
+                since: Some(updated_at.to_rfc3339()),
+            });
+        } else if status == "pending" {
+            if requester_id == user.id {
+                outgoing_requests.push(FriendUserItem {
+                    id: peer_id,
+                    name,
+                    avatar_url,
+                    relationship: "outgoing_pending".to_string(),
+                    since: Some(updated_at.to_rfc3339()),
+                });
+            } else {
+                incoming_requests.push(FriendUserItem {
+                    id: peer_id,
+                    name,
+                    avatar_url,
+                    relationship: "incoming_pending".to_string(),
+                    since: Some(updated_at.to_rfc3339()),
+                });
+            }
+        }
+    }
+
+    Ok(Json(FriendsListResponse {
+        friends,
+        incoming_requests,
+        outgoing_requests,
+    }))
+}
+
+pub async fn discover_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DiscoverUsersQuery>,
+) -> Result<Json<DiscoverUsersResponse>, StatusCode> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let q_pattern = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
+
+    let rows = sqlx::query(
+        "SELECT u.id, u.name, u.avatar_url,
+                f.status AS rel_status, f.requester_id
+         FROM playground_users u
+         LEFT JOIN playground_friendships f
+           ON LEAST(f.requester_id, f.addressee_id) = LEAST($1::int, u.id)
+          AND GREATEST(f.requester_id, f.addressee_id) = GREATEST($1::int, u.id)
+         WHERE u.id != $1
+           AND u.status = 'active'
+           AND ($2::text IS NULL OR u.name ILIKE $2)
+         ORDER BY u.last_login_at DESC, u.id DESC
+         LIMIT $3",
+    )
+    .bind(user.id)
+    .bind(q_pattern)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let items: Vec<FriendUserItem> = rows
+        .into_iter()
+        .map(|r| {
+            let rel_status: Option<String> = r.try_get("rel_status").ok().flatten();
+            let requester_id: Option<i32> = r.try_get("requester_id").ok().flatten();
+            let relationship = match rel_status.as_deref() {
+                Some("accepted") => "friends",
+                Some("pending") if requester_id == Some(user.id) => "outgoing_pending",
+                Some("pending") => "incoming_pending",
+                _ => "none",
+            }
+            .to_string();
+
+            FriendUserItem {
+                id: r.try_get("id").unwrap_or(0),
+                name: r.try_get("name").unwrap_or_default(),
+                avatar_url: r.try_get("avatar_url").unwrap_or_default(),
+                relationship,
+                since: None,
+            }
+        })
+        .collect();
+
+    Ok(Json(DiscoverUsersResponse {
+        count: items.len(),
+        items,
+    }))
+}
+
+#[derive(Serialize)]
+pub struct FriendActionResponse {
+    pub ok: bool,
+    pub status: String,
+}
+
+pub async fn send_friend_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<FriendRequestPayload>,
+) -> Result<(StatusCode, Json<FriendActionResponse>), (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    if payload.user_id == user.id || payload.user_id <= 0 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Target pengguna tidak valid.",
+        ));
+    }
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("friend-req:user:{}", user.id),
+        Duration::from_secs(3600),
+        30,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let target_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playground_users WHERE id = $1 AND status = 'active')",
+    )
+    .bind(payload.user_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+
+    if !target_active {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "Pengguna tidak ditemukan atau tidak aktif.",
+        ));
+    }
+
+    let (low, high) = if user.id < payload.user_id {
+        (user.id, payload.user_id)
+    } else {
+        (payload.user_id, user.id)
+    };
+
+    let existing = sqlx::query(
+        "SELECT id, requester_id, status
+         FROM playground_friendships
+         WHERE LEAST(requester_id, addressee_id) = $1
+           AND GREATEST(requester_id, addressee_id) = $2",
+    )
+    .bind(low)
+    .bind(high)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa pertemanan."))?;
+
+    if let Some(row) = existing {
+        let fid: i32 = row.try_get("id").unwrap_or(0);
+        let req_id: i32 = row.try_get("requester_id").unwrap_or(0);
+        let status: String = row.try_get("status").unwrap_or_default();
+
+        if status == "accepted" {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Anda sudah berteman dengan pengguna ini.",
+            ));
+        }
+        if req_id == user.id {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Permintaan pertemanan sudah dikirim.",
+            ));
+        }
+
+        // Target previously requested us -> auto-accept to become mutual friends.
+        sqlx::query(
+            "UPDATE playground_friendships SET status = 'accepted', updated_at = NOW() WHERE id = $1",
+        )
+        .bind(fid)
+        .execute(&state.db)
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menerima pertemanan."))?;
+
+        return Ok((
+            StatusCode::OK,
+            Json(FriendActionResponse {
+                ok: true,
+                status: "accepted".to_string(),
+            }),
+        ));
+    }
+
+    sqlx::query(
+        "INSERT INTO playground_friendships (requester_id, addressee_id, status)
+         VALUES ($1, $2, 'pending')",
+    )
+    .bind(user.id)
+    .bind(payload.user_id)
+    .execute(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mengirim permintaan teman."))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(FriendActionResponse {
+            ok: true,
+            status: "pending".to_string(),
+        }),
+    ))
+}
+
+pub async fn accept_friend_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(requester_id): Path<i32>,
+) -> Result<Json<FriendActionResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let result = sqlx::query(
+        "UPDATE playground_friendships
+         SET status = 'accepted', updated_at = NOW()
+         WHERE requester_id = $1 AND addressee_id = $2 AND status = 'pending'",
+    )
+    .bind(requester_id)
+    .bind(user.id)
+    .execute(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menerima permintaan teman."))?;
+
+    if result.rows_affected() == 0 {
+        return Err(err(
+            StatusCode::NOT_FOUND,
+            "Permintaan pertemanan tidak ditemukan.",
+        ));
+    }
+
+    Ok(Json(FriendActionResponse {
+        ok: true,
+        status: "accepted".to_string(),
+    }))
+}
+
+pub async fn remove_or_reject_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(other_user_id): Path<i32>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let result = sqlx::query(
+        "DELETE FROM playground_friendships
+         WHERE (requester_id = $1 AND addressee_id = $2)
+            OR (requester_id = $2 AND addressee_id = $1)",
+    )
+    .bind(user.id)
+    .bind(other_user_id)
+    .execute(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus pertemanan."))?;
+
+    if result.rows_affected() == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "Relasi pertemanan tidak ditemukan."));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1982,5 +2761,35 @@ mod tests {
         );
         assert_eq!(sanitize_avatar_url("javascript:alert(1)"), "");
         assert_eq!(sanitize_avatar_url("http://insecure.example.com/a.png"), "");
+    }
+
+    #[test]
+    fn normalizes_visibility_and_typography_allowlists() {
+        assert_eq!(normalize_visibility(""), Some("public"));
+        assert_eq!(normalize_visibility(" FRIENDS "), Some("friends"));
+        assert_eq!(normalize_visibility("private"), Some("private"));
+        assert_eq!(normalize_visibility("unlisted"), None);
+
+        assert_eq!(normalize_text_style(""), Some("classic"));
+        assert_eq!(normalize_text_style("script"), Some("script"));
+        assert_eq!(normalize_text_style("neon"), Some("neon"));
+        assert_eq!(normalize_text_style("<script>"), None);
+
+        assert_eq!(normalize_text_align(""), Some("center"));
+        assert_eq!(normalize_text_align("left"), Some("left"));
+        assert_eq!(normalize_text_align("justify"), None);
+
+        assert_eq!(
+            build_playground_media_url("https://api.idebox.my.id", "abc123", "public").as_deref(),
+            Some("https://api.idebox.my.id/v1/media/abc123")
+        );
+        assert_eq!(
+            build_playground_media_url("https://api.idebox.my.id", "abc123", "friends").as_deref(),
+            Some("https://api.idebox.my.id/v1/media/abc123")
+        );
+        assert_eq!(
+            build_playground_media_url("https://api.idebox.my.id", "abc123", "private").as_deref(),
+            Some("https://api.idebox.my.id/v1/playground/media/abc123")
+        );
     }
 }
