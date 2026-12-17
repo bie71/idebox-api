@@ -76,3 +76,4 @@ jobs:
             systemctl daemon-reload
             systemctl restart idebox-api.service
             systemctl is-active idebox-api.service
+            podman image prune -af
