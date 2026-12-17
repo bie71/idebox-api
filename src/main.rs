@@ -14,10 +14,11 @@ mod secret;
 mod short;
 mod site;
 mod ssrf;
+mod vps;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
-    http::{header, Method},
+    http::{header, HeaderValue, Method},
     routing::{any, delete, get, patch, post},
     Json, Router,
 };
@@ -30,7 +31,7 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock};
 use tower_http::{
-    cors::{Any, CorsLayer},
+    cors::{AllowOrigin, CorsLayer},
     limit::RequestBodyLimitLayer,
     trace::TraceLayer,
 };
@@ -45,9 +46,11 @@ pub struct AppState {
     pub login_rate_limiter: auth::LoginRateLimiter,
     pub proxy_rate_limiter: proxy::ProxyRateLimiter,
     pub playground_rate_limiter: playground::PlaygroundRateLimiter,
+    pub vps_rate_limiter: vps::VpsRateLimiter,
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub admin_token: Option<String>,
+    pub admin_allowed_origins: Vec<String>,
     pub google_oauth_client_id: Option<String>,
     pub drive_config: Option<media::DriveConfig>,
     pub drive_token_cache: Arc<RwLock<Option<media::CachedAccessToken>>>,
@@ -138,6 +141,19 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn parse_origin_list(env_key: &str, defaults: &[&str]) -> Vec<String> {
+    let mut items: Vec<String> = defaults.iter().map(|s| (*s).to_string()).collect();
+    if let Some(extra) = non_empty_env(env_key) {
+        for raw in extra.split(',') {
+            let trimmed = raw.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty() && !items.iter().any(|x| x.eq_ignore_ascii_case(&trimmed)) {
+                items.push(trimmed);
+            }
+        }
+    }
+    items
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -211,6 +227,25 @@ async fn main() {
         _ => None,
     };
 
+    let admin_allowed_origins = parse_origin_list(
+        "ADMIN_ALLOWED_ORIGINS",
+        &["https://www.idebox.my.id", "https://idebox.my.id"],
+    );
+    let app_allowed_origins = parse_origin_list(
+        "ALLOWED_ORIGINS",
+        &[
+            "https://www.idebox.my.id",
+            "https://idebox.my.id",
+            "https://playground.idebox.my.id",
+            "https://mock.idebox.my.id",
+        ],
+    );
+    let cors_origins: Vec<HeaderValue> = app_allowed_origins
+        .iter()
+        .chain(admin_allowed_origins.iter())
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+
     let state = AppState {
         db,
         started_at: Instant::now(),
@@ -220,9 +255,11 @@ async fn main() {
         login_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         proxy_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         playground_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+        vps_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id: non_empty_env("TELEGRAM_CHAT_ID"),
         admin_token: non_empty_env("ADMIN_TOKEN"),
+        admin_allowed_origins,
         google_oauth_client_id: non_empty_env("GOOGLE_OAUTH_CLIENT_ID")
             .or_else(|| non_empty_env("GDRIVE_CLIENT_ID")),
         drive_config,
@@ -230,7 +267,7 @@ async fn main() {
     };
 
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::list(cors_origins))
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -355,6 +392,7 @@ async fn main() {
             "/v1/playground/admin/comments/{id}",
             delete(playground::admin_delete_comment),
         )
+        .route("/v1/admin/vps/status", get(vps::get_vps_status))
         .layer(RequestBodyLimitLayer::new(128 * 1024));
 
     let app = Router::new()
