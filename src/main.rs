@@ -5,6 +5,7 @@ mod db;
 mod docs;
 mod inspect;
 mod logs;
+mod media;
 mod news;
 mod proxy;
 mod secret;
@@ -13,7 +14,7 @@ mod site;
 mod ssrf;
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{header, Method},
     routing::{any, delete, get, post},
     Json, Router,
@@ -44,6 +45,8 @@ pub struct AppState {
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub admin_token: Option<String>,
+    pub drive_config: Option<media::DriveConfig>,
+    pub drive_token_cache: Arc<RwLock<Option<media::CachedAccessToken>>>,
 }
 
 #[derive(Serialize)]
@@ -101,6 +104,12 @@ async fn index() -> Json<IndexResponse> {
             "PUT  /v1/docs/{id}",
             "DELETE /v1/docs/{id}",
             "POST /v1/docs/reset-defaults",
+            "GET  /v1/media/status",
+            "GET  /v1/media",
+            "POST /v1/media/upload",
+            "GET  /v1/media/{id}",
+            "PATCH /v1/media/{id}",
+            "DELETE /v1/media/{id}",
         ],
     })
 }
@@ -167,6 +176,33 @@ async fn main() {
         }
     });
 
+    let max_upload_mb: usize = non_empty_env("MAX_UPLOAD_MB")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, 1024);
+    let max_upload_bytes = max_upload_mb * 1024 * 1024;
+
+    let drive_config = match (
+        non_empty_env("GDRIVE_CLIENT_ID"),
+        non_empty_env("GDRIVE_CLIENT_SECRET"),
+        non_empty_env("GDRIVE_REFRESH_TOKEN"),
+    ) {
+        (Some(client_id), Some(client_secret), Some(refresh_token)) => {
+            tracing::info!(
+                "Google Drive media storage enabled (max upload: {} MB)",
+                max_upload_mb
+            );
+            Some(media::DriveConfig {
+                client_id,
+                client_secret,
+                refresh_token,
+                folder_id: non_empty_env("GDRIVE_FOLDER_ID"),
+                max_upload_bytes,
+            })
+        }
+        _ => None,
+    };
+
     let state = AppState {
         db,
         started_at: Instant::now(),
@@ -178,6 +214,8 @@ async fn main() {
         telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id: non_empty_env("TELEGRAM_CHAT_ID"),
         admin_token: non_empty_env("ADMIN_TOKEN"),
+        drive_config,
+        drive_token_cache: Arc::new(RwLock::new(None)),
     };
 
     let cors = CorsLayer::new()
@@ -186,12 +224,17 @@ async fn main() {
             Method::GET,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    let app = Router::new()
+    let upload_router = Router::new()
+        .route("/v1/media/upload", post(media::upload_media))
+        .layer(DefaultBodyLimit::max(max_upload_bytes + 4 * 1024 * 1024));
+
+    let api_router = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
         .route("/v1/inspect/dns", get(inspect::inspect_dns))
@@ -239,7 +282,19 @@ async fn main() {
             axum::routing::put(docs::update_doc).delete(docs::delete_doc),
         )
         .route("/v1/docs/reset-defaults", post(docs::reset_default_docs))
-        .layer(RequestBodyLimitLayer::new(128 * 1024))
+        .route("/v1/media/status", get(media::media_status))
+        .route("/v1/media", get(media::list_media))
+        .route(
+            "/v1/media/{id}",
+            get(media::serve_media)
+                .patch(media::update_media)
+                .delete(media::delete_media),
+        )
+        .layer(RequestBodyLimitLayer::new(128 * 1024));
+
+    let app = Router::new()
+        .merge(api_router)
+        .merge(upload_router)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);

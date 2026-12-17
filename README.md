@@ -18,6 +18,7 @@ Runs isolated inside a **Podman Quadlet** container behind **Caddy** auto-HTTPS 
 | **Admin Auth (PostgreSQL + Argon2id)** | Sistem login username & password untuk `/_manage-data` di `www.idebox.my.id` dengan hash Argon2id, session token 7 hari di PostgreSQL, dan proteksi brute-force (10 percobaan / 15 menit) untuk membaca & menghapus inbox pesan kontak. |
 | **Activity & Security Logs** | Mencatat riwayat aktivitas & keamanan (login sukses/gagal/rate-limit, pesan masuk, spam honeypot, penghapusan pesan, pembuatan & penghancuran burn secret) ke PostgreSQL (maks 500 log terbaru) untuk dipantau dari `/_manage-data`. |
 | **Burn-After-Reading Secret Share** | Berbagi data sensitif (`.env`, API key, password server/DB) lewat **link sekali baca**. Teks dienkripsi **AES-256-GCM di browser** (Zero-Knowledge, kunci hanya ada di `#fragment` URL), server hanya menyimpan ciphertext di PostgreSQL dan **langsung menghapusnya secara atomik** (`DELETE ... RETURNING`) begitu dibuka 1 kali atau saat TTL habis. |
+| **Google Drive Media Storage & CRUD** | Upload, list, cari, rename, hapus, dan proxy-stream file umum apa saja (gambar, favicon, icon, SVG, PDF, arsip — configurable via `MAX_UPLOAD_MB` hingga **1024 MB / 1 GB** dengan streaming Resumable Upload agar hemat RAM) yang disimpan ke Google Drive via OAuth2 Refresh Token dan disajikan lewat `https://api.idebox.my.id/v1/media/{id}` (bebas CORS/hotlink). |
 
 ---
 
@@ -76,6 +77,14 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 - `GET /v1/logs?prefix=auth.&limit=100` — Mengambil log aktivitas & keamanan terbaru (membutuhkan autentikasi admin).
 - `DELETE /v1/logs` — Membersihkan seluruh riwayat log (membutuhkan autentikasi admin).
 
+### 10. Google Drive Media Storage & CRUD
+- `GET /v1/media/status` — Mengecek apakah integrasi Google Drive aktif & batas ukuran upload (admin).
+- `GET /v1/media?q=...&limit=50` — Menampilkan daftar file pada folder Google Drive (`GDRIVE_FOLDER_ID`) dengan pencarian nama (admin).
+- `POST /v1/media/upload` — Upload file umum (`multipart/form-data`: `file`, `name`, `public`, batas configurable lewat `MAX_UPLOAD_MB` sampai 1024 MB / 1 GB menggunakan streaming Resumable Upload) ke Google Drive dan mengembalikan `proxy_url`, `direct_url`, dan `web_view_link` (admin).
+- `GET /v1/media/{id}` — Proxy publik untuk menyajikan file dari Google Drive dengan `Content-Type` asli dan `Cache-Control: public, max-age=86400` (ideal untuk gambar, favicon, dan icon).
+- `PATCH /v1/media/{id}` — Mengubah nama (`name`) atau deskripsi (`description`) file di Google Drive (admin).
+- `DELETE /v1/media/{id}` — Menghapus permanen file dari Google Drive (admin).
+
 ### 7. Burn-After-Reading Secret Share (PostgreSQL, Zero-Knowledge)
 - `POST /v1/secret`
   - Body JSON: `{"ciphertext": "<base64url>", "iv": "<base64url>", "ttl_seconds": 3600}` (TTL 60 detik – 7 hari, max 96 KB).
@@ -112,6 +121,11 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 | `ADMIN_USERNAME` | Tidak | - | Username akun admin awal yang otomatis di-seed ke tabel `admin_users` saat startup |
 | `ADMIN_PASSWORD` | Tidak | - | Password akun admin awal (otomatis di-hash Argon2id ke PostgreSQL saat startup) |
 | `ADMIN_TOKEN` | Tidak | - | Bearer token statis opsional (fallback) untuk akses `GET /v1/contact/messages` |
+| `GDRIVE_CLIENT_ID` | Tidak | - | Google Cloud OAuth 2.0 Client ID untuk fitur Media Drive CRUD |
+| `GDRIVE_CLIENT_SECRET` | Tidak | - | Google Cloud OAuth 2.0 Client Secret |
+| `GDRIVE_REFRESH_TOKEN` | Tidak | - | OAuth 2.0 Refresh Token akun Google Drive tujuan |
+| `GDRIVE_FOLDER_ID` | Tidak | - | ID folder Google Drive tujuan penyimpanan file upload (opsional) |
+| `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB) |
 
 ---
 

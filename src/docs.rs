@@ -370,21 +370,13 @@ pub async fn reset_default_docs(
     Ok(Json(ListDocsResponse { count, items }))
 }
 
-/// Seeds initial documentation sections into PostgreSQL if the table is empty.
+/// Seeds initial documentation sections into PostgreSQL (using ON CONFLICT DO NOTHING
+/// so existing/custom sections are never overwritten, while newly added default sections are inserted).
 pub async fn seed_default_docs_if_empty(pool: &PgPool) {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM docs_sections")
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0);
-
-    if count > 0 {
-        return;
-    }
-
     if let Err(e) = insert_default_sections(pool, "system").await {
         tracing::error!("failed to seed default docs_sections: {e}");
     } else {
-        tracing::info!("seeded default documentation sections into PostgreSQL");
+        tracing::info!("ensured default documentation sections in PostgreSQL");
     }
 }
 
@@ -949,6 +941,76 @@ systemctl reload caddy
 # Cek port lokal yang sedang listening
 ss -tlnp | grep -E '3001|3002|3100|3101|3102|80|443'
 ```"#,
+        },
+        SeedDoc {
+            slug: "google-drive-media",
+            title: "Google Drive Media Storage & CRUD",
+            category: "Fitur",
+            badge: "DRIVE",
+            summary: "Upload dan kelola file umum (gambar, favicon, icon, SVG, PDF, arsip) langsung ke Google Drive melalui idebox-api dan Dashboard Admin.",
+            sort_order: 45,
+            content_md: r#"Fitur **Media Drive** memungkinkan admin mengunggah, melihat daftar, mengganti nama (*rename*), menyalin URL, dan menghapus file apa saja (batas ukuran configurable via env `MAX_UPLOAD_MB`, default **25 MB**, maksimal **1024 MB / 1 GB**) langsung ke **Google Drive** melalui backend `idebox-api` dengan **streaming Resumable Upload & streaming proxy download** agar hemat RAM VPS.
+
+File aset lokal bawaan (`public/img/*`) tetap dipertahankan apa adanya. Fitur ini dipakai sebagai cara modern saat ingin mengganti gambar Hero, thumbnail Proyek, cover Blog, **Favicon**, icon, maupun menyimpan file umum lainnya tanpa perlu commit ulang ke Git.
+
+### Endpoint REST API (`api.idebox.my.id`)
+
+| Method | Endpoint | Akses | Fungsi |
+|---|---|---|---|
+| `GET` | `/v1/media/status` | Admin | Cek status koneksi Google Drive & batas ukuran upload |
+| `GET` | `/v1/media?q=...` | Admin | Daftar file pada folder Google Drive (`GDRIVE_FOLDER_ID`) + pencarian |
+| `POST` | `/v1/media/upload` | Admin | Upload file umum (`multipart/form-data`: `file`, `name`, `public`) |
+| `GET` | `/v1/media/{id}` | Publik | Proxy stream file dengan `Content-Type` asli & `Cache-Control: 1 hari` (bebas CORS/hotlink) |
+| `PATCH` | `/v1/media/{id}` | Admin | Rename atau ubah deskripsi file di Google Drive |
+| `DELETE` | `/v1/media/{id}` | Admin | Hapus permanen file dari Google Drive |
+
+### Panduan Konfigurasi di Google Cloud Console
+
+Karena akun Google Drive pribadi (`@gmail.com`) tidak mendukung kuota storage via Service Account, `idebox-api` menggunakan **OAuth2 Refresh Token** yang aman di sisi server.
+
+1. **Buat Project & Aktifkan Google Drive API**
+   - Buka [Google Cloud Console](https://console.cloud.google.com/), buat project baru (misal `idebox-media`).
+   - Masuk ke **APIs & Services → Library**, cari **Google Drive API**, lalu klik **Enable**.
+2. **Konfigurasi OAuth Consent Screen**
+   - Masuk ke **APIs & Services → OAuth consent screen** (atau **Google Auth Platform → Audience**).
+   - Pilih **External**, isi App Name (`Idebox Media`) & email Anda.
+   - Di bagian **Test Users**, tambahkan alamat email Gmail pemilik Google Drive Anda.
+   - *(Opsional tapi sangat disarankan)*: klik **Publish App** ke status *In Production* agar Refresh Token tidak kadaluarsa setiap 7 hari (tidak perlu verifikasi Google karena hanya dipakai akun sendiri; saat login cukup klik *Advanced → Go to Idebox Media*).
+3. **Buat OAuth 2.0 Client ID**
+   - Masuk ke **APIs & Services → Credentials → + Create Credentials → OAuth client ID**.
+   - Pilih **Web application**, beri nama `Idebox API`.
+   - Tambahkan **Authorized redirect URI**: `https://developers.google.com/oauthplayground`
+   - Klik **Create**, lalu simpan **`Client ID`** dan **`Client Secret`**.
+4. **Ambil Refresh Token via OAuth 2.0 Playground**
+   - Buka [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/).
+   - Klik ikon **Gear (Settings)** di kanan atas → centang **Use your own OAuth credentials** → masukkan `OAuth Client ID` & `OAuth Client secret`.
+   - Di panel kiri (**Step 1**), pilih scope `https://www.googleapis.com/auth/drive.file` (atau `https://www.googleapis.com/auth/drive` jika ingin melihat semua file di folder tersebut).
+   - Klik **Authorize APIs**, login dengan akun Google Anda, lalu izinkan akses.
+   - Di **Step 2**, klik **Exchange authorization code for tokens**, lalu salin nilai **`Refresh token`**.
+5. **Buat Folder Khusus di Google Drive**
+   - Buat folder baru di Google Drive (misal `idebox-media`), buka foldernya, lalu salin **Folder ID** dari URL browser: `https://drive.google.com/drive/folders/<GDRIVE_FOLDER_ID>`.
+6. **Pasang Environment Variables di VPS**
+   Tambahkan ke file environment Quadlet `idebox-api` di VPS lalu restart service:
+
+```bash
+GDRIVE_CLIENT_ID=xxxx.apps.googleusercontent.com
+GDRIVE_CLIENT_SECRET=GOCSPX-xxxx
+GDRIVE_REFRESH_TOKEN=1//04xxxx
+GDRIVE_FOLDER_ID=1AbCdEfGhIjKlMnOpQrStUvWxYz
+MAX_UPLOAD_MB=1024
+```
+
+> **Catatan Reverse Proxy:** Jika domain `api.idebox.my.id` melewati **Cloudflare Proxy (Orange Cloud)** paket Free, Cloudflare membatasi ukuran 1 HTTP request body maksimal **100 MB**. Untuk upload di atas 100 MB hingga **1 GB**, pastikan subdomain API menggunakan mode **DNS Only (Grey Cloud)** atau langsung ke Caddy VPS.
+
+```bash
+systemctl --user restart idebox-api
+# atau jika system quadlet:
+systemctl restart idebox-api
+```
+
+### Cara Pakai di Dashboard (`/_manage-data`)
+- Buka tab **Media Drive** untuk mengunggah file umum, mencari, *rename*, menyalin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau menghapus file.
+- Gunakan tombol **Upload** langsung di sebelah field **Gambar Hero**, **Gambar Proyek**, **Gambar Blog**, atau **Favicon URL** (di tab **Kontak, Menu & Footer**), lalu klik **Simpan Perubahan**."#,
         },
     ]
 }
