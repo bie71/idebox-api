@@ -172,7 +172,9 @@ pub struct PublicCommentItem {
     pub post_id: i32,
     pub content_text: String,
     pub created_at: String,
+    pub updated_at: Option<String>,
     pub author: PublicAuthor,
+    pub can_edit: bool,
     pub can_delete: bool,
 }
 
@@ -246,6 +248,7 @@ pub struct AdminCommentItem {
     pub author_avatar_url: String,
     pub content_text: String,
     pub created_at: String,
+    pub updated_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1304,7 +1307,7 @@ pub async fn list_comments(
     };
 
     let rows = sqlx::query(
-        "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at,
+        "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at, c.updated_at,
                 u.name AS author_name, u.avatar_url AS author_avatar_url
          FROM playground_comments c
          JOIN playground_users u ON u.id = c.user_id
@@ -1323,16 +1326,19 @@ pub async fn list_comments(
             let author_id: i32 = r.try_get("user_id").unwrap_or(0);
             let created_at: DateTime<Utc> =
                 r.try_get("created_at").unwrap_or_else(|_| Utc::now());
+            let updated_at: Option<DateTime<Utc>> = r.try_get("updated_at").ok().flatten();
             PublicCommentItem {
                 id: r.try_get("id").unwrap_or(0),
                 post_id: r.try_get("post_id").unwrap_or(post_id),
                 content_text: r.try_get("content_text").unwrap_or_default(),
                 created_at: created_at.to_rfc3339(),
+                updated_at: updated_at.map(|dt| dt.to_rfc3339()),
                 author: PublicAuthor {
                     id: author_id,
                     name: r.try_get("author_name").unwrap_or_default(),
                     avatar_url: r.try_get("author_avatar_url").unwrap_or_default(),
                 },
+                can_edit: viewer_id == Some(author_id),
                 can_delete: viewer_id == Some(author_id) || viewer_id == Some(post_owner_id),
             }
         })
@@ -1426,14 +1432,99 @@ pub async fn create_comment(
             post_id,
             content_text,
             created_at: created_at.to_rfc3339(),
+            updated_at: None,
             author: PublicAuthor {
                 id: user.id,
                 name: user.name,
                 avatar_url: user.avatar_url,
             },
+            can_edit: true,
             can_delete: true,
         }),
     ))
+}
+
+pub async fn update_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(comment_id): Path<i32>,
+    Json(payload): Json<CreateCommentRequest>,
+) -> Result<Json<PublicCommentItem>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Silakan login dengan akun Google terlebih dahulu.",
+        ));
+    };
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("edit_comment:user:{}", user.id),
+        Duration::from_secs(3600),
+        40,
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let row = sqlx::query(
+        "SELECT c.id, c.post_id, c.user_id, c.created_at, p.user_id AS post_owner_id
+         FROM playground_comments c
+         JOIN playground_posts p ON p.id = c.post_id
+         WHERE c.id = $1",
+    )
+    .bind(comment_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa komentar."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Komentar tidak ditemukan."));
+    };
+
+    let owner_id: i32 = row.try_get("user_id").unwrap_or(0);
+    if owner_id != user.id {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Anda hanya dapat mengedit komentar milik Anda sendiri.",
+        ));
+    }
+
+    let content_text = sanitize_plain_text(&payload.content_text, MAX_COMMENT_CHARS, false)
+        .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+
+    let now = Utc::now();
+    sqlx::query(
+        "UPDATE playground_comments
+         SET content_text = $1, updated_at = $2
+         WHERE id = $3",
+    )
+    .bind(&content_text)
+    .bind(now)
+    .bind(comment_id)
+    .execute(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui komentar."))?;
+
+    let post_id: i32 = row.try_get("post_id").unwrap_or(0);
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or(now);
+
+    Ok(Json(PublicCommentItem {
+        id: comment_id,
+        post_id,
+        content_text,
+        created_at: created_at.to_rfc3339(),
+        updated_at: Some(now.to_rfc3339()),
+        author: PublicAuthor {
+            id: user.id,
+            name: user.name,
+            avatar_url: user.avatar_url,
+        },
+        can_edit: true,
+        can_delete: true,
+    }))
 }
 
 pub async fn delete_comment(
@@ -1692,7 +1783,7 @@ pub async fn admin_list_posts(
         }
 
         let crows = sqlx::query(
-            "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at,
+            "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at, c.updated_at,
                     u.name AS author_name, u.email AS author_email, u.avatar_url AS author_avatar_url
              FROM playground_comments c
              JOIN playground_users u ON u.id = c.user_id
@@ -1708,6 +1799,7 @@ pub async fn admin_list_posts(
             let pid: i32 = cr.try_get("post_id").unwrap_or(0);
             let created_at: DateTime<Utc> =
                 cr.try_get("created_at").unwrap_or_else(|_| Utc::now());
+            let updated_at: Option<DateTime<Utc>> = cr.try_get("updated_at").ok().flatten();
             comments_by_post
                 .entry(pid)
                 .or_default()
@@ -1720,6 +1812,7 @@ pub async fn admin_list_posts(
                     author_avatar_url: cr.try_get("author_avatar_url").unwrap_or_default(),
                     content_text: cr.try_get("content_text").unwrap_or_default(),
                     created_at: created_at.to_rfc3339(),
+                    updated_at: updated_at.map(|dt| dt.to_rfc3339()),
                 });
         }
     }

@@ -166,8 +166,10 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             post_id INTEGER NOT NULL REFERENCES playground_posts(id) ON DELETE CASCADE,
             user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
             content_text TEXT NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ
         )",
+        "ALTER TABLE playground_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
         "CREATE INDEX IF NOT EXISTS idx_playground_comments_post_created
             ON playground_comments(post_id, created_at ASC)",
     ];

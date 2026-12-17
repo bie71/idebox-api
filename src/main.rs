@@ -333,7 +333,7 @@ async fn main() {
         )
         .route(
             "/v1/playground/comments/{id}",
-            delete(playground::delete_comment),
+            patch(playground::update_comment).delete(playground::delete_comment),
         )
         .route(
             "/v1/playground/admin/users",
