@@ -29,7 +29,7 @@ Runs isolated inside a **Podman Quadlet** container behind **Caddy** auto-HTTPS 
 Base URL: **`https://api.idebox.my.id`**
 
 ### 1. Service Info & Health
-- `GET /` — Lists available endpoints
+- `GET /` — Minimal service status (`service`, `status`) without exposing endpoint list
 - `GET /health` — Service status, PostgreSQL connectivity (`postgres:ok`), version, and uptime in seconds
 
 ### 2. Live Network / SSL / DNS / HTTP Inspector
