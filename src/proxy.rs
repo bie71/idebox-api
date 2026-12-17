@@ -22,6 +22,7 @@ const RATE_LIMIT_MAX_REQUESTS: usize = 30;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 6;
+const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MB
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MB
 
 const BLOCKED_REQ_HEADERS: &[&str] = &[
@@ -52,6 +53,8 @@ pub struct ProxyRequest {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
+    pub body_base64: Option<String>,
     #[serde(default = "default_true")]
     pub follow_redirects: bool,
 }
@@ -74,7 +77,7 @@ pub struct ProxyError {
     pub error: String,
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
+pub(crate) fn extract_client_ip(headers: &HeaderMap) -> String {
     headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
@@ -98,7 +101,7 @@ fn extract_client_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-async fn check_rate_limit(limiter: &ProxyRateLimiter, ip: &str) -> Result<(), (StatusCode, Json<ProxyError>)> {
+pub(crate) async fn check_rate_limit(limiter: &ProxyRateLimiter, ip: &str) -> Result<(), (StatusCode, Json<ProxyError>)> {
     let mut map = limiter.lock().await;
     let now = Instant::now();
 
@@ -150,6 +153,75 @@ fn bad_gateway(msg: String) -> (StatusCode, Json<ProxyError>) {
     (StatusCode::BAD_GATEWAY, Json(ProxyError { error: msg }))
 }
 
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+
+    let estimated = (cleaned.len() / 4) * 3;
+    if estimated > MAX_REQUEST_BODY_BYTES + 3 {
+        return Err(format!(
+            "Request body too large (max {} MB)",
+            MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let mut out = Vec::with_capacity(estimated);
+    for (chunk_idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == cleaned.len();
+        let a = val(chunk[0]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Invalid base64 character".to_string())?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("Invalid base64 padding".to_string());
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid base64 padding".to_string());
+            }
+            let c = val(chunk[2]).ok_or_else(|| "Invalid base64 character".to_string())?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2]).ok_or_else(|| "Invalid base64 character".to_string())?;
+            let d = val(chunk[3]).ok_or_else(|| "Invalid base64 character".to_string())?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+
+    if out.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(format!(
+            "Request body too large (max {} MB)",
+            MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+        ));
+    }
+
+    Ok(out)
+}
+
 pub async fn proxy_http(
     State(state): State<AppState>,
     req_headers: HeaderMap,
@@ -193,7 +265,32 @@ pub async fn proxy_http(
     }
 
     let initial_origin = current_url.origin();
-    let mut current_body = payload.body.clone();
+    let mut current_body: Option<Vec<u8>> = if let Some(ref b64) = payload.body_base64 {
+        if b64.trim().is_empty() {
+            None
+        } else {
+            let bytes = decode_base64(b64).map_err(bad_req)?;
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(bytes)
+            }
+        }
+    } else if let Some(ref b) = payload.body {
+        if b.len() > MAX_REQUEST_BODY_BYTES {
+            return Err(bad_req(format!(
+                "Request body too large (max {} MB)",
+                MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+        if b.is_empty() {
+            None
+        } else {
+            Some(b.as_bytes().to_vec())
+        }
+    } else {
+        None
+    };
     let start = Instant::now();
     let max_hops = if payload.follow_redirects {
         MAX_REDIRECTS
@@ -326,5 +423,20 @@ pub async fn proxy_http(
             duration_ms: start.elapsed().as_millis(),
             redirects,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_base64;
+
+    #[test]
+    fn decodes_standard_and_binary_base64() {
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64("SGVsbG8gV29ybGQh").unwrap(), b"Hello World!");
+        assert_eq!(decode_base64("AAEC/f7/").unwrap(), vec![0, 1, 2, 253, 254, 255]);
+        assert!(decode_base64("not!valid").is_err());
+        assert!(decode_base64("abc").is_err());
     }
 }

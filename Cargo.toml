@@ -6,7 +6,15 @@ edition = "2021"
 [dependencies]
 argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart"] }
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.13"
+prost-reflect = { version = "0.14", features = ["serde"] }
+protox = "0.7"
 quick-xml = "0.37"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "multipart", "stream"] }

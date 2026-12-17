@@ -3,6 +3,7 @@ mod bins;
 mod contact;
 mod db;
 mod docs;
+mod grpc;
 mod inspect;
 mod logs;
 mod media;
@@ -73,6 +74,8 @@ async fn index() -> Json<IndexResponse> {
             "GET  /v1/inspect/ssl?host=example.com&port=443",
             "GET  /v1/inspect/http?url=https://example.com",
             "POST /v1/proxy",
+            "POST /v1/grpc/reflect",
+            "POST /v1/grpc/invoke",
             "POST /v1/bins",
             "ANY  /v1/hook/{bin_id}",
             "GET  /v1/bins/{bin_id}/requests",
@@ -234,13 +237,19 @@ async fn main() {
         .route("/v1/media/upload", post(media::upload_media))
         .layer(DefaultBodyLimit::max(max_upload_bytes + 4 * 1024 * 1024));
 
+    let proxy_router = Router::new()
+        .route("/v1/proxy", post(proxy::proxy_http))
+        .route("/v1/grpc/reflect", post(grpc::grpc_reflect))
+        .route("/v1/grpc/invoke", post(grpc::grpc_invoke))
+        .layer(DefaultBodyLimit::max(15 * 1024 * 1024))
+        .layer(RequestBodyLimitLayer::new(15 * 1024 * 1024));
+
     let api_router = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
         .route("/v1/inspect/dns", get(inspect::inspect_dns))
         .route("/v1/inspect/ssl", get(inspect::inspect_ssl))
         .route("/v1/inspect/http", get(inspect::inspect_http))
-        .route("/v1/proxy", post(proxy::proxy_http))
         .route("/v1/bins", post(bins::create_bin))
         .route("/v1/hook/{bin_id}", any(bins::capture_hook_root))
         .route("/v1/hook/{bin_id}/{*subpath}", any(bins::capture_hook_subpath))
@@ -294,6 +303,7 @@ async fn main() {
 
     let app = Router::new()
         .merge(api_router)
+        .merge(proxy_router)
         .merge(upload_router)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
