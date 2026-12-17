@@ -91,6 +91,7 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 - `GET /v1/auth/google/config` — Status konfigurasi & `client_id` Google Sign-In.
 - `POST /v1/auth/google` — Verifikasi Google `id_token` (`email_verified`), upsert `playground_users`, & kembalikan session token `pg_*`.
 - `GET /v1/auth/google/me` & `POST /v1/auth/google/logout` — Profil & logout sesi user Playground.
+- `PATCH /v1/playground/profile`, `POST /v1/playground/profile/avatar`, `DELETE /v1/playground/account` — Pengaturan ubah nama tampilan, upload foto profil baru ke Google Drive, dan tutup akun permanen (beserta pembersihan media Drive).
 - `GET /v1/playground/posts` — Feed berprivasi (`filter=all|friends|mine`, cursor pagination, breakdown reaction; post `public` terbaca publik, `friends` hanya teman mutual, `private` hanya pemilik).
 - `POST /v1/playground/media/upload` — Upload foto Playground (maks 5 MB, cek magic bytes JPG/PNG/WebP/GIF, kuota 20/hari) ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID`) dengan opsi `visibility` (`private` tanpa izin publik Drive).
 - `GET /v1/playground/media/{id}` — Akses hak khusus untuk media `private` (verifikasi sesi pemilik `pg_*` atau Admin).

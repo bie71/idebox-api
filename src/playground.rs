@@ -89,6 +89,17 @@ pub struct GoogleMeResponse {
     pub user: PlaygroundUserInfo,
 }
 
+#[derive(Deserialize)]
+pub struct UpdateProfileRequest {
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct UpdateProfileResponse {
+    pub ok: bool,
+    pub user: PlaygroundUserInfo,
+}
+
 #[derive(Serialize)]
 pub struct UploadPlaygroundMediaResponse {
     pub file_id: String,
@@ -738,8 +749,15 @@ pub async fn google_login(
          VALUES ($1, $2, $3, $4, NOW())
          ON CONFLICT (google_sub) DO UPDATE
          SET email = EXCLUDED.email,
-             name = EXCLUDED.name,
-             avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE playground_users.avatar_url END,
+             name = CASE
+               WHEN playground_users.custom_name THEN playground_users.name
+               ELSE EXCLUDED.name
+             END,
+             avatar_url = CASE
+               WHEN playground_users.custom_avatar THEN playground_users.avatar_url
+               WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url
+               ELSE playground_users.avatar_url
+             END,
              last_login_at = NOW()
          RETURNING id, email, name, avatar_url, status, created_at",
     )
@@ -2728,6 +2746,333 @@ pub async fn remove_or_reject_friend(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// --- User Profile Settings & Close Account Handlers ---
+
+fn normalize_display_name(raw: &str) -> Result<String, &'static str> {
+    let cleaned = sanitize_plain_text(raw, 120, false)
+        .map_err(|_| "Nama tampilan wajib diisi (maks 80 karakter).")?;
+    let single_line: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = single_line.chars().count();
+    if count == 0 {
+        return Err("Nama tampilan wajib diisi.");
+    }
+    if count > 80 {
+        return Err("Nama tampilan maksimal 80 karakter.");
+    }
+    Ok(single_line)
+}
+
+pub async fn update_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateProfileRequest>,
+) -> Result<Json<UpdateProfileResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("profile:user:{}", user.id),
+        Duration::from_secs(3600),
+        15,
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let name = normalize_display_name(&payload.name).map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+
+    let row = sqlx::query(
+        "UPDATE playground_users
+         SET name = $1, custom_name = TRUE
+         WHERE id = $2 AND status = 'active'
+         RETURNING id, email, name, avatar_url, status, created_at",
+    )
+    .bind(&name)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui profil."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Pengguna tidak ditemukan."));
+    };
+
+    let email: String = row.try_get("email").unwrap_or(user.email);
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "playground.profile.updated",
+        &email,
+        &ip,
+        "User mengubah nama profil Playground",
+    )
+    .await;
+
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    Ok(Json(UpdateProfileResponse {
+        ok: true,
+        user: PlaygroundUserInfo {
+            id: row.try_get("id").unwrap_or(user.id),
+            email,
+            name: row.try_get("name").unwrap_or(name),
+            avatar_url: row.try_get("avatar_url").unwrap_or(user.avatar_url),
+            status: row.try_get("status").unwrap_or_else(|_| "active".to_string()),
+            created_at: created_at.to_rfc3339(),
+        },
+    }))
+}
+
+pub async fn upload_profile_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<UpdateProfileResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let Some(cfg) = state.drive_config.as_ref() else {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Penyimpanan Google Drive belum dikonfigurasi di server.",
+        ));
+    };
+
+    let ip = extract_client_ip(&headers);
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("avatar:user:{}", user.id),
+        Duration::from_secs(3600),
+        10,
+        Some(Duration::from_secs(5)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let daily_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM playground_media
+         WHERE user_id = $1 AND created_at > NOW() - INTERVAL '24 hours'",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+
+    if daily_count >= MAX_DAILY_UPLOADS_PER_USER {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Batas upload harian Anda telah tercapai.",
+        ));
+    }
+
+    let mut file_bytes: Option<Vec<u8>> = None;
+    while let Some(mut field) = multipart.next_field().await.map_err(|_| {
+        err(StatusCode::BAD_REQUEST, "Gagal membaca data upload foto profil.")
+    })? {
+        if field.name() == Some("file") {
+            let mut buf = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|_| {
+                err(StatusCode::BAD_REQUEST, "Gagal membaca stream file gambar.")
+            })? {
+                if buf.len() + chunk.len() > MAX_IMAGE_BYTES {
+                    return Err(err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Ukuran foto profil maksimal 5 MB.",
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            file_bytes = Some(buf);
+            break;
+        }
+    }
+
+    let bytes = file_bytes.ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "Field 'file' wajib disertakan.")
+    })?;
+    if bytes.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "File foto kosong."));
+    }
+
+    let Some((mime_type, ext)) = detect_image_magic_mime(&bytes) else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Format file tidak didukung. Gunakan JPG, PNG, WebP, atau GIF.",
+        ));
+    };
+
+    let old_avatar_file_id: String =
+        sqlx::query_scalar("SELECT avatar_file_id FROM playground_users WHERE id = $1")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+    let rand_code: String = rand::rngs::OsRng
+        .sample_iter(&Alphanumeric)
+        .take(10)
+        .map(char::from)
+        .collect();
+    let filename = format!("pg-avatar-u{}-{}-{}.{}", user.id, Utc::now().timestamp(), rand_code, ext);
+    let size_bytes = bytes.len();
+    let target_folder = cfg
+        .playground_folder_id
+        .as_deref()
+        .or(cfg.folder_id.as_deref());
+
+    let drive_file_id = crate::media::upload_bytes_to_drive(
+        &state,
+        &filename,
+        mime_type,
+        bytes,
+        target_folder,
+        true,
+    )
+    .await
+    .map_err(|(code, msg)| err(code, &msg))?;
+
+    if let Err(e) = sqlx::query(
+        "INSERT INTO playground_media (drive_file_id, user_id, mime_type, size_bytes, attached_post_id, visibility)
+         VALUES ($1, $2, $3, $4, 0, 'public')",
+    )
+    .bind(&drive_file_id)
+    .bind(user.id)
+    .bind(mime_type)
+    .bind(size_bytes as i64)
+    .execute(&state.db)
+    .await
+    {
+        tracing::error!("failed inserting avatar playground_media: {e}");
+        crate::media::delete_drive_file_best_effort(&state, &drive_file_id).await;
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Gagal mencatat metadata foto profil.",
+        ));
+    }
+
+    let avatar_url = format!(
+        "{}/v1/media/{}",
+        state.public_base_url.trim_end_matches('/'),
+        drive_file_id
+    );
+
+    let row = sqlx::query(
+        "UPDATE playground_users
+         SET avatar_url = $1, avatar_file_id = $2, custom_avatar = TRUE
+         WHERE id = $3 AND status = 'active'
+         RETURNING id, email, name, avatar_url, status, created_at",
+    )
+    .bind(&avatar_url)
+    .bind(&drive_file_id)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui foto profil."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Pengguna tidak ditemukan."));
+    };
+
+    if !old_avatar_file_id.is_empty() && old_avatar_file_id != drive_file_id {
+        let _ = sqlx::query("DELETE FROM playground_media WHERE drive_file_id = $1")
+            .bind(&old_avatar_file_id)
+            .execute(&state.db)
+            .await;
+        crate::media::delete_drive_file_best_effort(&state, &old_avatar_file_id).await;
+    }
+
+    let email: String = row.try_get("email").unwrap_or(user.email);
+    crate::logs::record_log(
+        &state.db,
+        "playground.profile.avatar_updated",
+        &email,
+        &ip,
+        &format!("User memperbarui foto profil ({drive_file_id})"),
+    )
+    .await;
+
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    Ok(Json(UpdateProfileResponse {
+        ok: true,
+        user: PlaygroundUserInfo {
+            id: row.try_get("id").unwrap_or(user.id),
+            email,
+            name: row.try_get("name").unwrap_or(user.name),
+            avatar_url: row.try_get("avatar_url").unwrap_or(avatar_url),
+            status: row.try_get("status").unwrap_or_else(|_| "active".to_string()),
+            created_at: created_at.to_rfc3339(),
+        },
+    }))
+}
+
+pub async fn close_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let media_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT drive_file_id FROM playground_media WHERE user_id = $1",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let avatar_fid: String =
+        sqlx::query_scalar("SELECT avatar_file_id FROM playground_users WHERE id = $1")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+    let result = sqlx::query(
+        "DELETE FROM playground_users WHERE id = $1 AND status = 'active'",
+    )
+    .bind(user.id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("close_account failed for user {}: {e}", user.id);
+        err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menutup akun Playground.")
+    })?;
+
+    if result.rows_affected() == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "Akun tidak ditemukan."));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for fid in media_ids.into_iter().chain(std::iter::once(avatar_fid)) {
+        if !fid.is_empty() && seen.insert(fid.clone()) {
+            crate::media::delete_drive_file_best_effort(&state, &fid).await;
+        }
+    }
+
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "playground.account.closed",
+        &user.email,
+        &ip,
+        &format!("User menutup akun Playground (#{})", user.id),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2791,5 +3136,12 @@ mod tests {
             build_playground_media_url("https://api.idebox.my.id", "abc123", "private").as_deref(),
             Some("https://api.idebox.my.id/v1/playground/media/abc123")
         );
+
+        assert_eq!(
+            normalize_display_name("  Bie   Developer \n ").unwrap(),
+            "Bie Developer"
+        );
+        assert!(normalize_display_name("   ").is_err());
+        assert!(normalize_display_name(&"a".repeat(81)).is_err());
     }
 }

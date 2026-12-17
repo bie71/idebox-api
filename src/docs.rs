@@ -1057,6 +1057,9 @@ systemctl restart idebox-api
 | `POST` | `/v1/auth/google` | Publik | Verifikasi `id_token` Google & terbitkan session token |
 | `GET` | `/v1/auth/google/me` | Google User | Info profil user yang sedang login |
 | `POST` | `/v1/auth/google/logout` | Google User | Hapus sesi login Google aktif |
+| `PATCH` | `/v1/playground/profile` | Google User | Ubah nama tampilan profil (email tetap mengikuti Google) |
+| `POST` | `/v1/playground/profile/avatar` | Google User | Upload foto profil baru (maks 5 MB, Drive) |
+| `DELETE` | `/v1/playground/account` | Google User | Tutup akun Playground permanen & hapus media Drive terkait |
 | `GET` | `/v1/playground/posts` | Publik / Auth | Daftar feed terfilter privasi (`filter=all\|friends\|mine`, cursor pagination) |
 | `POST` | `/v1/playground/media/upload` | Google User | Upload gambar (maks 5 MB, magic bytes check, opsi `visibility`) ke Google Drive |
 | `GET` | `/v1/playground/media/{id}` | Pemilik / Admin | Stream media `private` berhak akses khusus |

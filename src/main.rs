@@ -287,6 +287,10 @@ async fn main() {
             "/v1/playground/media/upload",
             post(playground::upload_playground_media),
         )
+        .route(
+            "/v1/playground/profile/avatar",
+            post(playground::upload_profile_avatar),
+        )
         .layer(DefaultBodyLimit::max(6 * 1024 * 1024));
 
     let proxy_router = Router::new()
@@ -355,6 +359,8 @@ async fn main() {
         .route("/v1/auth/google", post(playground::google_login))
         .route("/v1/auth/google/me", get(playground::google_me))
         .route("/v1/auth/google/logout", post(playground::google_logout))
+        .route("/v1/playground/profile", patch(playground::update_profile))
+        .route("/v1/playground/account", delete(playground::close_account))
         .route(
             "/v1/playground/posts",
             get(playground::list_posts).post(playground::create_post),

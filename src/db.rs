@@ -118,10 +118,16 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             email TEXT UNIQUE NOT NULL,
             name TEXT NOT NULL,
             avatar_url TEXT NOT NULL DEFAULT '',
+            avatar_file_id TEXT NOT NULL DEFAULT '',
+            custom_name BOOLEAN NOT NULL DEFAULT FALSE,
+            custom_avatar BOOLEAN NOT NULL DEFAULT FALSE,
             status TEXT NOT NULL DEFAULT 'active',
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             last_login_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
+        "ALTER TABLE playground_users ADD COLUMN IF NOT EXISTS avatar_file_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE playground_users ADD COLUMN IF NOT EXISTS custom_name BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE playground_users ADD COLUMN IF NOT EXISTS custom_avatar BOOLEAN NOT NULL DEFAULT FALSE",
         "CREATE TABLE IF NOT EXISTS playground_sessions (
             token TEXT PRIMARY KEY,
             user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
