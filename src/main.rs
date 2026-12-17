@@ -8,6 +8,7 @@ mod inspect;
 mod logs;
 mod media;
 mod news;
+mod playground;
 mod proxy;
 mod secret;
 mod short;
@@ -17,7 +18,7 @@ mod ssrf;
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{header, Method},
-    routing::{any, delete, get, post},
+    routing::{any, delete, get, patch, post},
     Json, Router,
 };
 use serde::Serialize;
@@ -43,9 +44,11 @@ pub struct AppState {
     pub contact_rate_limiter: contact::RateLimiter,
     pub login_rate_limiter: auth::LoginRateLimiter,
     pub proxy_rate_limiter: proxy::ProxyRateLimiter,
+    pub playground_rate_limiter: playground::PlaygroundRateLimiter,
     pub telegram_bot_token: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub admin_token: Option<String>,
+    pub google_oauth_client_id: Option<String>,
     pub drive_config: Option<media::DriveConfig>,
     pub drive_token_cache: Arc<RwLock<Option<media::CachedAccessToken>>>,
 }
@@ -176,6 +179,7 @@ async fn main() {
             ticker.tick().await;
             secret::cleanup_expired_secrets(&cleanup_pool).await;
             auth::cleanup_expired_sessions(&cleanup_pool).await;
+            playground::cleanup_expired_sessions(&cleanup_pool).await;
         }
     });
 
@@ -200,6 +204,7 @@ async fn main() {
                 client_secret,
                 refresh_token,
                 folder_id: non_empty_env("GDRIVE_FOLDER_ID"),
+                playground_folder_id: non_empty_env("GDRIVE_PLAYGROUND_FOLDER_ID"),
                 max_upload_bytes,
             })
         }
@@ -214,9 +219,12 @@ async fn main() {
         contact_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         login_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         proxy_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+        playground_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
         telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
         telegram_chat_id: non_empty_env("TELEGRAM_CHAT_ID"),
         admin_token: non_empty_env("ADMIN_TOKEN"),
+        google_oauth_client_id: non_empty_env("GOOGLE_OAUTH_CLIENT_ID")
+            .or_else(|| non_empty_env("GDRIVE_CLIENT_ID")),
         drive_config,
         drive_token_cache: Arc::new(RwLock::new(None)),
     };
@@ -236,6 +244,13 @@ async fn main() {
     let upload_router = Router::new()
         .route("/v1/media/upload", post(media::upload_media))
         .layer(DefaultBodyLimit::max(max_upload_bytes + 4 * 1024 * 1024));
+
+    let playground_upload_router = Router::new()
+        .route(
+            "/v1/playground/media/upload",
+            post(playground::upload_playground_media),
+        )
+        .layer(DefaultBodyLimit::max(6 * 1024 * 1024));
 
     let proxy_router = Router::new()
         .route("/v1/proxy", post(proxy::proxy_http))
@@ -299,12 +314,54 @@ async fn main() {
                 .patch(media::update_media)
                 .delete(media::delete_media),
         )
+        .route("/v1/auth/google/config", get(playground::google_auth_config))
+        .route("/v1/auth/google", post(playground::google_login))
+        .route("/v1/auth/google/me", get(playground::google_me))
+        .route("/v1/auth/google/logout", post(playground::google_logout))
+        .route(
+            "/v1/playground/posts",
+            get(playground::list_posts).post(playground::create_post),
+        )
+        .route("/v1/playground/posts/{id}", delete(playground::delete_post))
+        .route(
+            "/v1/playground/posts/{id}/react",
+            post(playground::toggle_reaction),
+        )
+        .route(
+            "/v1/playground/posts/{id}/comments",
+            get(playground::list_comments).post(playground::create_comment),
+        )
+        .route(
+            "/v1/playground/comments/{id}",
+            delete(playground::delete_comment),
+        )
+        .route(
+            "/v1/playground/admin/users",
+            get(playground::admin_list_users),
+        )
+        .route(
+            "/v1/playground/admin/users/{id}",
+            patch(playground::admin_update_user_status),
+        )
+        .route(
+            "/v1/playground/admin/posts",
+            get(playground::admin_list_posts),
+        )
+        .route(
+            "/v1/playground/admin/posts/{id}",
+            delete(playground::admin_delete_post),
+        )
+        .route(
+            "/v1/playground/admin/comments/{id}",
+            delete(playground::admin_delete_comment),
+        )
         .layer(RequestBodyLimitLayer::new(128 * 1024));
 
     let app = Router::new()
         .merge(api_router)
         .merge(proxy_router)
         .merge(upload_router)
+        .merge(playground_upload_router)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state);

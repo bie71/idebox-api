@@ -18,6 +18,7 @@ pub struct DriveConfig {
     pub client_secret: String,
     pub refresh_token: String,
     pub folder_id: Option<String>,
+    pub playground_folder_id: Option<String>,
     pub max_upload_bytes: usize,
 }
 
@@ -161,7 +162,7 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-fn valid_drive_id(id: &str) -> bool {
+pub(crate) fn valid_drive_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -196,7 +197,7 @@ fn map_drive_file(dto: DriveFileDto, base_url: &str) -> MediaItem {
     }
 }
 
-async fn get_access_token(
+pub(crate) async fn get_access_token(
     state: &AppState,
 ) -> Result<String, (StatusCode, Json<MediaError>)> {
     let Some(cfg) = state.drive_config.as_ref() else {
@@ -842,10 +843,20 @@ pub async fn serve_media(
     if meta.trashed {
         return Err(StatusCode::NOT_FOUND);
     }
-    if let Some(folder_id) = cfg.folder_id.as_deref() {
-        if !meta.parents.iter().any(|p| p == folder_id) {
-            return Err(StatusCode::NOT_FOUND);
-        }
+    let allowed_folders: Vec<&str> = [
+        cfg.folder_id.as_deref(),
+        cfg.playground_folder_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !allowed_folders.is_empty()
+        && !meta
+            .parents
+            .iter()
+            .any(|p| allowed_folders.iter().any(|f| f == p))
+    {
+        return Err(StatusCode::NOT_FOUND);
     }
     if let Some(sz) = meta.size.as_deref().and_then(|s| s.parse::<usize>().ok()) {
         if sz > cfg.max_upload_bytes {
@@ -892,4 +903,116 @@ pub async fn serve_media(
     builder
         .body(Body::from_stream(resp.bytes_stream()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub(crate) async fn upload_bytes_to_drive(
+    state: &AppState,
+    filename: &str,
+    mime: &str,
+    bytes: Vec<u8>,
+    folder_id: Option<&str>,
+) -> Result<String, (StatusCode, String)> {
+    let token = get_access_token(state)
+        .await
+        .map_err(|(code, Json(e))| (code, e.error))?;
+
+    let total_bytes = bytes.len();
+    let mut metadata = serde_json::json!({
+        "name": sanitize_filename(filename),
+    });
+    if let Some(folder) = folder_id {
+        metadata["parents"] = serde_json::json!([folder]);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error".to_string()))?;
+
+    let init_resp = client
+        .post("https://www.googleapis.com/upload/drive/v3/files")
+        .bearer_auth(&token)
+        .query(&[("uploadType", "resumable"), ("fields", "id")])
+        .header("X-Upload-Content-Type", mime)
+        .header("X-Upload-Content-Length", total_bytes.to_string())
+        .json(&metadata)
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("playground drive init failed: {e}");
+            (StatusCode::BAD_GATEWAY, "Gagal menghubungi Google Drive.".to_string())
+        })?;
+
+    if !init_resp.status().is_success() {
+        let body = init_resp.text().await.unwrap_or_default();
+        tracing::error!("playground drive init error: {body}");
+        return Err((StatusCode::BAD_GATEWAY, "Google Drive menolak inisialisasi upload.".to_string()));
+    }
+
+    let upload_uri = init_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            (StatusCode::BAD_GATEWAY, "Google Drive tidak mengembalikan Location URI.".to_string())
+        })?;
+
+    let upload_resp = client
+        .put(&upload_uri)
+        .header(reqwest::header::CONTENT_TYPE, mime)
+        .header(reqwest::header::CONTENT_LENGTH, total_bytes)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("playground drive upload failed: {e}");
+            (StatusCode::BAD_GATEWAY, "Gagal mengunggah gambar ke Google Drive.".to_string())
+        })?;
+
+    if !upload_resp.status().is_success() {
+        let body = upload_resp.text().await.unwrap_or_default();
+        tracing::error!("playground drive upload error: {body}");
+        return Err((StatusCode::BAD_GATEWAY, "Google Drive menolak upload gambar.".to_string()));
+    }
+
+    #[derive(Deserialize)]
+    struct CreatedId {
+        id: String,
+    }
+    let created: CreatedId = upload_resp.json().await.map_err(|_| {
+        (StatusCode::BAD_GATEWAY, "Respon upload Google Drive tidak valid.".to_string())
+    })?;
+
+    let perm_url = format!("https://www.googleapis.com/drive/v3/files/{}/permissions", created.id);
+    if let Err(e) = client
+        .post(&perm_url)
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "role": "reader", "type": "anyone" }))
+        .send()
+        .await
+    {
+        tracing::warn!("failed to set public permission for {}: {e}", created.id);
+    }
+
+    Ok(created.id)
+}
+
+pub(crate) async fn delete_drive_file_best_effort(state: &AppState, file_id: &str) {
+    if !valid_drive_id(file_id) {
+        return;
+    }
+    let Ok(token) = get_access_token(state).await else {
+        return;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return;
+    };
+    let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
+    if let Err(e) = client.delete(&url).bearer_auth(&token).send().await {
+        tracing::warn!("best-effort drive delete failed for {file_id}: {e}");
+    }
 }

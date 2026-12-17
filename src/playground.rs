@@ -1,0 +1,1893 @@
+use axum::{
+    extract::{Multipart, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rand::{distributions::Alphanumeric, Rng};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{PgPool, Row};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+use crate::AppState;
+
+const SESSION_TTL_DAYS: i64 = 14;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_TEXT_CHARS: usize = 2000;
+const MAX_STYLED_TEXT_CHARS: usize = 220;
+const MAX_COMMENT_CHARS: usize = 500;
+const MAX_DAILY_UPLOADS_PER_USER: i64 = 20;
+
+const ALLOWED_STYLE_PRESETS: &[&str] = &[
+    "ocean",
+    "sunset",
+    "emerald",
+    "violet",
+    "midnight",
+    "coral",
+];
+
+const ALLOWED_REACTIONS: &[&str] = &["like", "love", "haha", "wow", "fire"];
+
+pub type PlaygroundRateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
+
+#[derive(Clone, Serialize)]
+pub struct PlaygroundUserInfo {
+    pub id: i32,
+    pub email: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PublicAuthor {
+    pub id: i32,
+    pub name: String,
+    pub avatar_url: String,
+}
+
+#[derive(Serialize)]
+pub struct ApiError {
+    pub ok: bool,
+    pub error: String,
+}
+
+#[derive(Serialize)]
+pub struct GoogleAuthConfigResponse {
+    pub configured: bool,
+    pub client_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct GoogleAuthRequest {
+    pub id_token: String,
+}
+
+#[derive(Serialize)]
+pub struct GoogleAuthResponse {
+    pub ok: bool,
+    pub token: String,
+    pub expires_at: String,
+    pub user: PlaygroundUserInfo,
+}
+
+#[derive(Serialize)]
+pub struct GoogleMeResponse {
+    pub authenticated: bool,
+    pub user: PlaygroundUserInfo,
+}
+
+#[derive(Serialize)]
+pub struct UploadPlaygroundMediaResponse {
+    pub file_id: String,
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+pub struct ListPostsQuery {
+    pub cursor: Option<i32>,
+    pub limit: Option<i64>,
+    pub user_id: Option<i32>,
+}
+
+#[derive(Deserialize)]
+pub struct CreatePostRequest {
+    pub post_type: String,
+    #[serde(default)]
+    pub content_text: String,
+    #[serde(default)]
+    pub style_preset: String,
+    #[serde(default)]
+    pub media_file_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct ReactRequest {
+    pub reaction_type: String,
+}
+
+#[derive(Deserialize)]
+pub struct CreateCommentRequest {
+    pub content_text: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ReactionBreakdown {
+    pub like: i64,
+    pub love: i64,
+    pub haha: i64,
+    pub wow: i64,
+    pub fire: i64,
+}
+
+impl Default for ReactionBreakdown {
+    fn default() -> Self {
+        Self {
+            like: 0,
+            love: 0,
+            haha: 0,
+            wow: 0,
+            fire: 0,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PublicPostItem {
+    pub id: i32,
+    pub post_type: String,
+    pub content_text: String,
+    pub style_preset: String,
+    pub media_file_id: String,
+    pub media_url: Option<String>,
+    pub created_at: String,
+    pub author: PublicAuthor,
+    pub reactions_count: i64,
+    pub reactions_breakdown: ReactionBreakdown,
+    pub comments_count: i64,
+    pub viewer_reaction: Option<String>,
+    pub can_delete: bool,
+}
+
+#[derive(Serialize)]
+pub struct ListPostsResponse {
+    pub count: usize,
+    pub next_cursor: Option<i32>,
+    pub items: Vec<PublicPostItem>,
+}
+
+#[derive(Serialize)]
+pub struct PublicCommentItem {
+    pub id: i32,
+    pub post_id: i32,
+    pub content_text: String,
+    pub created_at: String,
+    pub author: PublicAuthor,
+    pub can_delete: bool,
+}
+
+#[derive(Serialize)]
+pub struct ListCommentsResponse {
+    pub count: usize,
+    pub items: Vec<PublicCommentItem>,
+}
+
+#[derive(Serialize)]
+pub struct ReactResponse {
+    pub ok: bool,
+    pub post_id: i32,
+    pub viewer_reaction: Option<String>,
+    pub reactions_count: i64,
+    pub reactions_breakdown: ReactionBreakdown,
+}
+
+// --- Admin Monitoring Types ---
+
+#[derive(Serialize)]
+pub struct AdminPlaygroundUserItem {
+    pub id: i32,
+    pub email: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub status: String,
+    pub created_at: String,
+    pub last_login_at: String,
+    pub posts_count: i64,
+    pub comments_count: i64,
+    pub reactions_given_count: i64,
+    pub reactions_received_count: i64,
+}
+
+#[derive(Serialize)]
+pub struct AdminListUsersResponse {
+    pub count: usize,
+    pub users: Vec<AdminPlaygroundUserItem>,
+}
+
+#[derive(Deserialize)]
+pub struct AdminUpdateUserRequest {
+    pub status: String,
+}
+
+#[derive(Deserialize)]
+pub struct AdminListPostsQuery {
+    pub user_id: Option<i32>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct AdminReactionUserItem {
+    pub user_id: i32,
+    pub name: String,
+    pub email: String,
+    pub avatar_url: String,
+    pub reaction_type: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct AdminCommentItem {
+    pub id: i32,
+    pub post_id: i32,
+    pub user_id: i32,
+    pub author_name: String,
+    pub author_email: String,
+    pub author_avatar_url: String,
+    pub content_text: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize)]
+pub struct AdminAuthorInfo {
+    pub id: i32,
+    pub name: String,
+    pub email: String,
+    pub avatar_url: String,
+    pub status: String,
+}
+
+#[derive(Serialize)]
+pub struct AdminPlaygroundPostItem {
+    pub id: i32,
+    pub post_type: String,
+    pub content_text: String,
+    pub style_preset: String,
+    pub media_file_id: String,
+    pub media_url: Option<String>,
+    pub created_at: String,
+    pub author: AdminAuthorInfo,
+    pub reactions_count: i64,
+    pub reactions_breakdown: ReactionBreakdown,
+    pub reactions_users: Vec<AdminReactionUserItem>,
+    pub comments_count: i64,
+    pub comments: Vec<AdminCommentItem>,
+}
+
+#[derive(Serialize)]
+pub struct AdminListPostsResponse {
+    pub count: usize,
+    pub items: Vec<AdminPlaygroundPostItem>,
+}
+
+fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ApiError>) {
+    (
+        status,
+        Json(ApiError {
+            ok: false,
+            error: msg.to_string(),
+        }),
+    )
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn gen_session_token() -> String {
+    let rand_part: String = rand::rngs::OsRng
+        .sample_iter(&Alphanumeric)
+        .take(64)
+        .map(char::from)
+        .collect();
+    format!("pg_{rand_part}")
+}
+
+fn sanitize_avatar_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") && trimmed.len() <= 512 {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Normalizes user-supplied text: rejects null bytes, strips unsafe control chars,
+/// collapses excessive blank lines, and enforces max character count.
+fn sanitize_plain_text(
+    raw: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<String, &'static str> {
+    if raw.contains('\0') {
+        return Err("Teks mengandung karakter tidak valid.");
+    }
+
+    let cleaned: String = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+
+    let mut collapsed = String::with_capacity(cleaned.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in cleaned.trim().chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            consecutive_newlines = 0;
+            collapsed.push(ch);
+        }
+    }
+
+    let char_count = collapsed.chars().count();
+    if !allow_empty && char_count == 0 {
+        return Err("Konten teks tidak boleh kosong.");
+    }
+    if char_count > max_chars {
+        return Err("Panjang teks melebihi batas maksimal yang diizinkan.");
+    }
+
+    Ok(collapsed)
+}
+
+fn detect_image_magic_mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("image/jpeg", "jpg"));
+    }
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(("image/png", "png"));
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some(("image/gif", "gif"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", "webp"));
+    }
+    None
+}
+
+async fn check_rate_limit(
+    limiter: &PlaygroundRateLimiter,
+    key: &str,
+    window: Duration,
+    max_requests: usize,
+    cooldown: Option<Duration>,
+) -> Result<(), &'static str> {
+    let mut map = limiter.lock().await;
+    let now = Instant::now();
+
+    if map.len() > 5000 {
+        map.retain(|_, ts| {
+            ts.retain(|t| now.duration_since(*t) < Duration::from_secs(3600));
+            !ts.is_empty()
+        });
+    }
+
+    let entry = map.entry(key.to_string()).or_default();
+    entry.retain(|t| now.duration_since(*t) < window);
+
+    if let (Some(cd), Some(last)) = (cooldown, entry.last()) {
+        if now.duration_since(*last) < cd {
+            return Err("Terlalu cepat! Mohon tunggu beberapa detik sebelum mengirim lagi.");
+        }
+    }
+
+    if entry.len() >= max_requests {
+        return Err("Batas aktivitas tercapai. Coba lagi beberapa saat lagi.");
+    }
+
+    entry.push(now);
+    Ok(())
+}
+
+pub async fn cleanup_expired_sessions(pool: &PgPool) {
+    if let Err(e) = sqlx::query("DELETE FROM playground_sessions WHERE expires_at <= NOW()")
+        .execute(pool)
+        .await
+    {
+        tracing::warn!("failed cleaning expired playground_sessions: {e}");
+    }
+}
+
+pub async fn verify_playground_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<PlaygroundUserInfo> {
+    let token = crate::auth::extract_bearer(headers)?;
+    if !token.starts_with("pg_") {
+        return None;
+    }
+
+    let row = sqlx::query(
+        "SELECT u.id, u.email, u.name, u.avatar_url, u.status, u.created_at
+         FROM playground_sessions s
+         JOIN playground_users u ON u.id = s.user_id
+         WHERE s.token = $1 AND s.expires_at > NOW()",
+    )
+    .bind(token)
+    .fetch_optional(&state.db)
+    .await
+    .ok()??;
+
+    let status: String = row.try_get("status").unwrap_or_default();
+    if status != "active" {
+        return None;
+    }
+
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    Some(PlaygroundUserInfo {
+        id: row.try_get("id").unwrap_or(0),
+        email: row.try_get("email").unwrap_or_default(),
+        name: row.try_get("name").unwrap_or_default(),
+        avatar_url: row.try_get("avatar_url").unwrap_or_default(),
+        status,
+        created_at: created_at.to_rfc3339(),
+    })
+}
+
+pub async fn google_auth_config(State(state): State<AppState>) -> Json<GoogleAuthConfigResponse> {
+    Json(GoogleAuthConfigResponse {
+        configured: state.google_oauth_client_id.is_some(),
+        client_id: state.google_oauth_client_id.clone(),
+    })
+}
+
+pub async fn google_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<GoogleAuthRequest>,
+) -> Result<Json<GoogleAuthResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(expected_client_id) = state.google_oauth_client_id.as_deref() else {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Google Sign-In belum dikonfigurasi di server (GOOGLE_OAUTH_CLIENT_ID).",
+        ));
+    };
+
+    let ip = extract_client_ip(&headers);
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("glogin:ip:{ip}"),
+        Duration::from_secs(900),
+        25,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let id_token = payload.id_token.trim();
+    if id_token.is_empty() || id_token.len() > 8192 {
+        return Err(err(StatusCode::BAD_REQUEST, "Google ID token tidak valid."));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
+
+    let resp = client
+        .get("https://oauth2.googleapis.com/tokeninfo")
+        .query(&[("id_token", id_token)])
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("google tokeninfo request failed: {e}");
+            err(
+                StatusCode::BAD_GATEWAY,
+                "Gagal memverifikasi token dengan Google.",
+            )
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Token Google tidak valid atau sudah kedaluwarsa.",
+        ));
+    }
+
+    let info: Value = resp
+        .json()
+        .await
+        .map_err(|_| err(StatusCode::BAD_GATEWAY, "Respon Google tidak valid."))?;
+
+    let aud = info.get("aud").and_then(Value::as_str).unwrap_or("");
+    if aud != expected_client_id {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Client ID Google token tidak cocok.",
+        ));
+    }
+
+    let iss = info.get("iss").and_then(Value::as_str).unwrap_or("");
+    if !matches!(iss, "accounts.google.com" | "https://accounts.google.com") {
+        return Err(err(StatusCode::UNAUTHORIZED, "Issuer Google token tidak valid."));
+    }
+
+    let email_verified = match info.get("email_verified") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    if !email_verified {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Email akun Google harus sudah terverifikasi.",
+        ));
+    }
+
+    let sub = info
+        .get("sub")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Google sub tidak ditemukan."))?;
+
+    let email = info
+        .get("email")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.contains('@') && s.len() <= 254)
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Email Google tidak valid."))?;
+
+    let raw_name = info
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| email.split('@').next().unwrap_or("User"));
+    let name = sanitize_plain_text(raw_name, 80, true)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Google User".to_string());
+
+    let avatar_url = info
+        .get("picture")
+        .and_then(Value::as_str)
+        .map(sanitize_avatar_url)
+        .unwrap_or_default();
+
+    let row = sqlx::query(
+        "INSERT INTO playground_users (google_sub, email, name, avatar_url, last_login_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT (google_sub) DO UPDATE
+         SET email = EXCLUDED.email,
+             name = EXCLUDED.name,
+             avatar_url = CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE playground_users.avatar_url END,
+             last_login_at = NOW()
+         RETURNING id, email, name, avatar_url, status, created_at",
+    )
+    .bind(sub)
+    .bind(&email)
+    .bind(&name)
+    .bind(&avatar_url)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("upsert playground_user failed: {e}");
+        err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menyimpan profil pengguna.")
+    })?;
+
+    let user_id: i32 = row.try_get("id").unwrap_or(0);
+    let status: String = row.try_get("status").unwrap_or_else(|_| "active".to_string());
+    if status != "active" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Akun Anda telah dinonaktifkan oleh administrator.",
+        ));
+    }
+
+    let token = gen_session_token();
+    let now = Utc::now();
+    let expires_at = now + ChronoDuration::days(SESSION_TTL_DAYS);
+
+    sqlx::query(
+        "INSERT INTO playground_sessions (token, user_id, expires_at, created_at)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&token)
+    .bind(user_id)
+    .bind(expires_at)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuat sesi login."))?;
+
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or(now);
+    let user = PlaygroundUserInfo {
+        id: user_id,
+        email: row.try_get("email").unwrap_or(email),
+        name: row.try_get("name").unwrap_or(name),
+        avatar_url: row.try_get("avatar_url").unwrap_or(avatar_url),
+        status,
+        created_at: created_at.to_rfc3339(),
+    };
+
+    crate::logs::record_log(
+        &state.db,
+        "playground.auth.login",
+        &user.email,
+        &ip,
+        "Login Playground via Google",
+    )
+    .await;
+
+    Ok(Json(GoogleAuthResponse {
+        ok: true,
+        token,
+        expires_at: expires_at.to_rfc3339(),
+        user,
+    }))
+}
+
+pub async fn google_me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<GoogleMeResponse>, StatusCode> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    Ok(Json(GoogleMeResponse {
+        authenticated: true,
+        user,
+    }))
+}
+
+pub async fn google_logout(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
+    if let Some(token) = crate::auth::extract_bearer(&headers) {
+        if token.starts_with("pg_") {
+            let _ = sqlx::query("DELETE FROM playground_sessions WHERE token = $1")
+                .bind(token)
+                .execute(&state.db)
+                .await;
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+pub async fn upload_playground_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<UploadPlaygroundMediaResponse>), (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Silakan login dengan akun Google terlebih dahulu.",
+        ));
+    };
+
+    let Some(cfg) = state.drive_config.as_ref() else {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Penyimpanan Google Drive belum dikonfigurasi di server.",
+        ));
+    };
+
+    let ip = extract_client_ip(&headers);
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("upload:user:{}", user.id),
+        Duration::from_secs(3600),
+        12,
+        Some(Duration::from_secs(5)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let daily_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM playground_media
+         WHERE user_id = $1 AND created_at > NOW() - INTERVAL '24 hours'",
+    )
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+
+    if daily_count >= MAX_DAILY_UPLOADS_PER_USER {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Batas upload harian Anda (20 gambar/hari) telah tercapai.",
+        ));
+    }
+
+    let mut file_bytes: Option<Vec<u8>> = None;
+    while let Some(mut field) = multipart.next_field().await.map_err(|_| {
+        err(StatusCode::BAD_REQUEST, "Gagal membaca data multipart upload.")
+    })? {
+        if field.name() == Some("file") {
+            let mut buf = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|_| {
+                err(StatusCode::BAD_REQUEST, "Gagal membaca stream file gambar.")
+            })? {
+                if buf.len() + chunk.len() > MAX_IMAGE_BYTES {
+                    return Err(err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Ukuran gambar maksimal 5 MB.",
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            file_bytes = Some(buf);
+            break;
+        }
+    }
+
+    let bytes = file_bytes.ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "Field 'file' wajib disertakan.",
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "File gambar kosong."));
+    }
+
+    let Some((mime_type, ext)) = detect_image_magic_mime(&bytes) else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Format file tidak didukung. Hanya gambar JPG, PNG, WebP, atau GIF yang diizinkan.",
+        ));
+    };
+
+    let rand_code: String = rand::rngs::OsRng
+        .sample_iter(&Alphanumeric)
+        .take(10)
+        .map(char::from)
+        .collect();
+    let filename = format!("pg-u{}-{}-{}.{}", user.id, Utc::now().timestamp(), rand_code, ext);
+    let size_bytes = bytes.len();
+    let target_folder = cfg
+        .playground_folder_id
+        .as_deref()
+        .or(cfg.folder_id.as_deref());
+
+    let drive_file_id =
+        crate::media::upload_bytes_to_drive(&state, &filename, mime_type, bytes, target_folder)
+            .await
+            .map_err(|(code, msg)| err(code, &msg))?;
+
+    if let Err(e) = sqlx::query(
+        "INSERT INTO playground_media (drive_file_id, user_id, mime_type, size_bytes)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&drive_file_id)
+    .bind(user.id)
+    .bind(mime_type)
+    .bind(size_bytes as i64)
+    .execute(&state.db)
+    .await
+    {
+        tracing::error!("failed inserting playground_media: {e}");
+        crate::media::delete_drive_file_best_effort(&state, &drive_file_id).await;
+        return Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Gagal mencatat metadata gambar.",
+        ));
+    }
+
+    crate::logs::record_log(
+        &state.db,
+        "playground.media.uploaded",
+        &user.email,
+        &ip,
+        &format!("Upload gambar {drive_file_id} ({size_bytes} bytes)"),
+    )
+    .await;
+
+    let url = format!(
+        "{}/v1/media/{}",
+        state.public_base_url.trim_end_matches('/'),
+        drive_file_id
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(UploadPlaygroundMediaResponse {
+            file_id: drive_file_id,
+            mime_type: mime_type.to_string(),
+            size_bytes,
+            url,
+        }),
+    ))
+}
+
+async fn load_reaction_breakdowns(
+    pool: &PgPool,
+    post_ids: &[i32],
+) -> HashMap<i32, (i64, ReactionBreakdown)> {
+    let mut map: HashMap<i32, (i64, ReactionBreakdown)> = HashMap::new();
+    if post_ids.is_empty() {
+        return map;
+    }
+
+    let rows = sqlx::query(
+        "SELECT post_id, reaction_type, COUNT(*)::bigint AS cnt
+         FROM playground_reactions
+         WHERE post_id = ANY($1)
+         GROUP BY post_id, reaction_type",
+    )
+    .bind(post_ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for row in rows {
+        let pid: i32 = row.try_get("post_id").unwrap_or(0);
+        let rtype: String = row.try_get("reaction_type").unwrap_or_default();
+        let cnt: i64 = row.try_get("cnt").unwrap_or(0);
+        let entry = map.entry(pid).or_insert_with(|| (0, ReactionBreakdown::default()));
+        entry.0 += cnt;
+        match rtype.as_str() {
+            "like" => entry.1.like += cnt,
+            "love" => entry.1.love += cnt,
+            "haha" => entry.1.haha += cnt,
+            "wow" => entry.1.wow += cnt,
+            "fire" => entry.1.fire += cnt,
+            _ => {}
+        }
+    }
+
+    map
+}
+
+pub async fn list_posts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListPostsQuery>,
+) -> Result<Json<ListPostsResponse>, StatusCode> {
+    let viewer = verify_playground_user(&state, &headers).await;
+    let viewer_id = viewer.as_ref().map(|u| u.id);
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+
+    let rows = sqlx::query(
+        "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset, p.media_file_id, p.created_at,
+                u.name AS author_name, u.avatar_url AS author_avatar_url,
+                (SELECT COUNT(*)::bigint FROM playground_comments c WHERE c.post_id = p.id) AS comments_count
+         FROM playground_posts p
+         JOIN playground_users u ON u.id = p.user_id
+         WHERE u.status = 'active'
+           AND ($1::int IS NULL OR p.id < $1)
+           AND ($2::int IS NULL OR p.user_id = $2)
+         ORDER BY p.id DESC
+         LIMIT $3",
+    )
+    .bind(query.cursor)
+    .bind(query.user_id)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("list playground posts failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let post_ids: Vec<i32> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<i32, _>("id").ok())
+        .collect();
+
+    let breakdowns = load_reaction_breakdowns(&state.db, &post_ids).await;
+
+    let mut viewer_reactions: HashMap<i32, String> = HashMap::new();
+    if let (Some(vid), false) = (viewer_id, post_ids.is_empty()) {
+        let vrows = sqlx::query(
+            "SELECT post_id, reaction_type
+             FROM playground_reactions
+             WHERE user_id = $1 AND post_id = ANY($2)",
+        )
+        .bind(vid)
+        .bind(&post_ids)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        for vr in vrows {
+            if let (Ok(pid), Ok(rt)) = (vr.try_get("post_id"), vr.try_get("reaction_type")) {
+                viewer_reactions.insert(pid, rt);
+            }
+        }
+    }
+
+    let base_url = state.public_base_url.trim_end_matches('/');
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: i32 = r.try_get("id").unwrap_or(0);
+        let author_id: i32 = r.try_get("user_id").unwrap_or(0);
+        let media_file_id: String = r.try_get("media_file_id").unwrap_or_default();
+        let media_url = if media_file_id.is_empty() {
+            None
+        } else {
+            Some(format!("{base_url}/v1/media/{media_file_id}"))
+        };
+        let created_at: DateTime<Utc> = r.try_get("created_at").unwrap_or_else(|_| Utc::now());
+        let (reactions_count, reactions_breakdown) =
+            breakdowns.get(&id).cloned().unwrap_or_default();
+
+        items.push(PublicPostItem {
+            id,
+            post_type: r.try_get("post_type").unwrap_or_default(),
+            content_text: r.try_get("content_text").unwrap_or_default(),
+            style_preset: r.try_get("style_preset").unwrap_or_default(),
+            media_file_id,
+            media_url,
+            created_at: created_at.to_rfc3339(),
+            author: PublicAuthor {
+                id: author_id,
+                name: r.try_get("author_name").unwrap_or_default(),
+                avatar_url: r.try_get("author_avatar_url").unwrap_or_default(),
+            },
+            reactions_count,
+            reactions_breakdown,
+            comments_count: r.try_get("comments_count").unwrap_or(0),
+            viewer_reaction: viewer_reactions.get(&id).cloned(),
+            can_delete: viewer_id == Some(author_id),
+        });
+    }
+
+    let next_cursor = if (items.len() as i64) == limit {
+        items.last().map(|p| p.id)
+    } else {
+        None
+    };
+
+    Ok(Json(ListPostsResponse {
+        count: items.len(),
+        next_cursor,
+        items,
+    }))
+}
+
+pub async fn create_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreatePostRequest>,
+) -> Result<(StatusCode, Json<PublicPostItem>), (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Silakan login dengan akun Google untuk membuat postingan.",
+        ));
+    };
+
+    let ip = extract_client_ip(&headers);
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("post:user:{}", user.id),
+        Duration::from_secs(3600),
+        10,
+        Some(Duration::from_secs(20)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("post:ip:{ip}"),
+        Duration::from_secs(3600),
+        25,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let post_type = payload.post_type.trim().to_lowercase();
+    let (content_text, style_preset, media_file_id) = match post_type.as_str() {
+        "text" => {
+            let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, false)
+                .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+            (text, String::new(), String::new())
+        }
+        "styled_text" => {
+            let text = sanitize_plain_text(&payload.content_text, MAX_STYLED_TEXT_CHARS, false)
+                .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+            let preset = payload.style_preset.trim().to_lowercase();
+            if !ALLOWED_STYLE_PRESETS.contains(&preset.as_str()) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "Preset background styled text tidak valid.",
+                ));
+            }
+            (text, preset, String::new())
+        }
+        "image" => {
+            let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, true)
+                .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+            let fid = payload.media_file_id.trim().to_string();
+            if !crate::media::valid_drive_id(&fid) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "ID media gambar tidak valid.",
+                ));
+            }
+            let owned = sqlx::query(
+                "SELECT id FROM playground_media
+                 WHERE drive_file_id = $1 AND user_id = $2 AND attached_post_id IS NULL",
+            )
+            .bind(&fid)
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memverifikasi media."))?;
+
+            if owned.is_none() {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "Media gambar tidak ditemukan atau bukan milik Anda.",
+                ));
+            }
+            (text, String::new(), fid)
+        }
+        _ => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Tipe post harus 'text', 'styled_text', atau 'image'.",
+            ));
+        }
+    };
+
+    if !content_text.is_empty() {
+        let is_duplicate: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM playground_posts
+                WHERE user_id = $1
+                  AND content_text = $2
+                  AND created_at > NOW() - INTERVAL '5 minutes'
+            )",
+        )
+        .bind(user.id)
+        .bind(&content_text)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(false);
+
+        if is_duplicate {
+            return Err(err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Postingan duplikat terdeteksi. Ubah teks atau tunggu beberapa menit.",
+            ));
+        }
+    }
+
+    let row = sqlx::query(
+        "INSERT INTO playground_posts (user_id, post_type, content_text, style_preset, media_file_id)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, created_at",
+    )
+    .bind(user.id)
+    .bind(&post_type)
+    .bind(&content_text)
+    .bind(&style_preset)
+    .bind(&media_file_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("create playground post failed: {e}");
+        err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menyimpan postingan.")
+    })?;
+
+    let post_id: i32 = row.try_get("id").unwrap_or(0);
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+
+    if !media_file_id.is_empty() {
+        let _ = sqlx::query(
+            "UPDATE playground_media SET attached_post_id = $1 WHERE drive_file_id = $2",
+        )
+        .bind(post_id)
+        .bind(&media_file_id)
+        .execute(&state.db)
+        .await;
+    }
+
+    let media_url = if media_file_id.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}/v1/media/{}",
+            state.public_base_url.trim_end_matches('/'),
+            media_file_id
+        ))
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(PublicPostItem {
+            id: post_id,
+            post_type,
+            content_text,
+            style_preset,
+            media_file_id,
+            media_url,
+            created_at: created_at.to_rfc3339(),
+            author: PublicAuthor {
+                id: user.id,
+                name: user.name,
+                avatar_url: user.avatar_url,
+            },
+            reactions_count: 0,
+            reactions_breakdown: ReactionBreakdown::default(),
+            comments_count: 0,
+            viewer_reaction: None,
+            can_delete: true,
+        }),
+    ))
+}
+
+pub async fn delete_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(post_id): Path<i32>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let row = sqlx::query("SELECT user_id, media_file_id FROM playground_posts WHERE id = $1")
+        .bind(post_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membaca post."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Postingan tidak ditemukan."));
+    };
+
+    let owner_id: i32 = row.try_get("user_id").unwrap_or(0);
+    if owner_id != user.id {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Anda hanya dapat menghapus postingan Anda sendiri.",
+        ));
+    }
+
+    let media_file_id: String = row.try_get("media_file_id").unwrap_or_default();
+    sqlx::query("DELETE FROM playground_posts WHERE id = $1")
+        .bind(post_id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus postingan."))?;
+
+    if !media_file_id.is_empty() {
+        let _ = sqlx::query("DELETE FROM playground_media WHERE drive_file_id = $1")
+            .bind(&media_file_id)
+            .execute(&state.db)
+            .await;
+        crate::media::delete_drive_file_best_effort(&state, &media_file_id).await;
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn toggle_reaction(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(post_id): Path<i32>,
+    Json(payload): Json<ReactRequest>,
+) -> Result<Json<ReactResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Silakan login dengan akun Google untuk memberi reaction.",
+        ));
+    };
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("react:user:{}", user.id),
+        Duration::from_secs(300),
+        60,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let rtype = payload.reaction_type.trim().to_lowercase();
+    if !ALLOWED_REACTIONS.contains(&rtype.as_str()) {
+        return Err(err(StatusCode::BAD_REQUEST, "Tipe reaction tidak valid."));
+    }
+
+    let post_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM playground_posts WHERE id = $1)")
+            .bind(post_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(false);
+    if !post_exists {
+        return Err(err(StatusCode::NOT_FOUND, "Postingan tidak ditemukan."));
+    }
+
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT reaction_type FROM playground_reactions WHERE post_id = $1 AND user_id = $2",
+    )
+    .bind(post_id)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or(None);
+
+    let viewer_reaction = if existing.as_deref() == Some(rtype.as_str()) {
+        sqlx::query("DELETE FROM playground_reactions WHERE post_id = $1 AND user_id = $2")
+            .bind(post_id)
+            .bind(user.id)
+            .execute(&state.db)
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membatalkan reaction."))?;
+        None
+    } else {
+        sqlx::query(
+            "INSERT INTO playground_reactions (post_id, user_id, reaction_type, created_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (post_id, user_id) DO UPDATE
+             SET reaction_type = EXCLUDED.reaction_type, created_at = NOW()",
+        )
+        .bind(post_id)
+        .bind(user.id)
+        .bind(&rtype)
+        .execute(&state.db)
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menyimpan reaction."))?;
+        Some(rtype)
+    };
+
+    let breakdowns = load_reaction_breakdowns(&state.db, &[post_id]).await;
+    let (reactions_count, reactions_breakdown) =
+        breakdowns.get(&post_id).cloned().unwrap_or_default();
+
+    Ok(Json(ReactResponse {
+        ok: true,
+        post_id,
+        viewer_reaction,
+        reactions_count,
+        reactions_breakdown,
+    }))
+}
+
+pub async fn list_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(post_id): Path<i32>,
+) -> Result<Json<ListCommentsResponse>, StatusCode> {
+    let viewer = verify_playground_user(&state, &headers).await;
+    let viewer_id = viewer.as_ref().map(|u| u.id);
+
+    let post_owner_id: Option<i32> =
+        sqlx::query_scalar("SELECT user_id FROM playground_posts WHERE id = $1")
+            .bind(post_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let Some(post_owner_id) = post_owner_id else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    let rows = sqlx::query(
+        "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at,
+                u.name AS author_name, u.avatar_url AS author_avatar_url
+         FROM playground_comments c
+         JOIN playground_users u ON u.id = c.user_id
+         WHERE c.post_id = $1 AND u.status = 'active'
+         ORDER BY c.created_at ASC, c.id ASC
+         LIMIT 200",
+    )
+    .bind(post_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let items: Vec<PublicCommentItem> = rows
+        .into_iter()
+        .map(|r| {
+            let author_id: i32 = r.try_get("user_id").unwrap_or(0);
+            let created_at: DateTime<Utc> =
+                r.try_get("created_at").unwrap_or_else(|_| Utc::now());
+            PublicCommentItem {
+                id: r.try_get("id").unwrap_or(0),
+                post_id: r.try_get("post_id").unwrap_or(post_id),
+                content_text: r.try_get("content_text").unwrap_or_default(),
+                created_at: created_at.to_rfc3339(),
+                author: PublicAuthor {
+                    id: author_id,
+                    name: r.try_get("author_name").unwrap_or_default(),
+                    avatar_url: r.try_get("author_avatar_url").unwrap_or_default(),
+                },
+                can_delete: viewer_id == Some(author_id) || viewer_id == Some(post_owner_id),
+            }
+        })
+        .collect();
+
+    Ok(Json(ListCommentsResponse {
+        count: items.len(),
+        items,
+    }))
+}
+
+pub async fn create_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(post_id): Path<i32>,
+    Json(payload): Json<CreateCommentRequest>,
+) -> Result<(StatusCode, Json<PublicCommentItem>), (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Silakan login dengan akun Google untuk berkomentar.",
+        ));
+    };
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("comment:user:{}", user.id),
+        Duration::from_secs(3600),
+        30,
+        Some(Duration::from_secs(5)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let post_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM playground_posts WHERE id = $1)")
+            .bind(post_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(false);
+    if !post_exists {
+        return Err(err(StatusCode::NOT_FOUND, "Postingan tidak ditemukan."));
+    }
+
+    let content_text = sanitize_plain_text(&payload.content_text, MAX_COMMENT_CHARS, false)
+        .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+
+    let is_duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM playground_comments
+            WHERE post_id = $1 AND user_id = $2
+              AND content_text = $3
+              AND created_at > NOW() - INTERVAL '2 minutes'
+        )",
+    )
+    .bind(post_id)
+    .bind(user.id)
+    .bind(&content_text)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+
+    if is_duplicate {
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Komentar duplikat terdeteksi. Tunggu beberapa saat.",
+        ));
+    }
+
+    let row = sqlx::query(
+        "INSERT INTO playground_comments (post_id, user_id, content_text)
+         VALUES ($1, $2, $3)
+         RETURNING id, created_at",
+    )
+    .bind(post_id)
+    .bind(user.id)
+    .bind(&content_text)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menyimpan komentar."))?;
+
+    let comment_id: i32 = row.try_get("id").unwrap_or(0);
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+
+    Ok((
+        StatusCode::CREATED,
+        Json(PublicCommentItem {
+            id: comment_id,
+            post_id,
+            content_text,
+            created_at: created_at.to_rfc3339(),
+            author: PublicAuthor {
+                id: user.id,
+                name: user.name,
+                avatar_url: user.avatar_url,
+            },
+            can_delete: true,
+        }),
+    ))
+}
+
+pub async fn delete_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(comment_id): Path<i32>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let row = sqlx::query(
+        "SELECT c.user_id AS comment_owner_id, p.user_id AS post_owner_id
+         FROM playground_comments c
+         JOIN playground_posts p ON p.id = c.post_id
+         WHERE c.id = $1",
+    )
+    .bind(comment_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa komentar."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Komentar tidak ditemukan."));
+    };
+
+    let comment_owner_id: i32 = row.try_get("comment_owner_id").unwrap_or(0);
+    let post_owner_id: i32 = row.try_get("post_owner_id").unwrap_or(0);
+    if user.id != comment_owner_id && user.id != post_owner_id {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Anda tidak memiliki izin untuk menghapus komentar ini.",
+        ));
+    }
+
+    sqlx::query("DELETE FROM playground_comments WHERE id = $1")
+        .bind(comment_id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus komentar."))?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// =============================================================================
+// ADMIN DASHBOARD INSPECTION & MODERATION ENDPOINTS
+// =============================================================================
+
+pub async fn admin_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminListUsersResponse>, StatusCode> {
+    if crate::auth::verify_admin_request(&state, &headers)
+        .await
+        .is_none()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let rows = sqlx::query(
+        "SELECT u.id, u.email, u.name, u.avatar_url, u.status, u.created_at, u.last_login_at,
+                (SELECT COUNT(*)::bigint FROM playground_posts p WHERE p.user_id = u.id) AS posts_count,
+                (SELECT COUNT(*)::bigint FROM playground_comments c WHERE c.user_id = u.id) AS comments_count,
+                (SELECT COUNT(*)::bigint FROM playground_reactions r WHERE r.user_id = u.id) AS reactions_given_count,
+                (SELECT COUNT(*)::bigint
+                 FROM playground_reactions r
+                 JOIN playground_posts p ON p.id = r.post_id
+                 WHERE p.user_id = u.id) AS reactions_received_count
+         FROM playground_users u
+         ORDER BY u.last_login_at DESC, u.id DESC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("admin list playground users failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let users: Vec<AdminPlaygroundUserItem> = rows
+        .into_iter()
+        .map(|r| {
+            let created_at: DateTime<Utc> =
+                r.try_get("created_at").unwrap_or_else(|_| Utc::now());
+            let last_login_at: DateTime<Utc> =
+                r.try_get("last_login_at").unwrap_or_else(|_| Utc::now());
+            AdminPlaygroundUserItem {
+                id: r.try_get("id").unwrap_or(0),
+                email: r.try_get("email").unwrap_or_default(),
+                name: r.try_get("name").unwrap_or_default(),
+                avatar_url: r.try_get("avatar_url").unwrap_or_default(),
+                status: r.try_get("status").unwrap_or_default(),
+                created_at: created_at.to_rfc3339(),
+                last_login_at: last_login_at.to_rfc3339(),
+                posts_count: r.try_get("posts_count").unwrap_or(0),
+                comments_count: r.try_get("comments_count").unwrap_or(0),
+                reactions_given_count: r.try_get("reactions_given_count").unwrap_or(0),
+                reactions_received_count: r.try_get("reactions_received_count").unwrap_or(0),
+            }
+        })
+        .collect();
+
+    Ok(Json(AdminListUsersResponse {
+        count: users.len(),
+        users,
+    }))
+}
+
+pub async fn admin_update_user_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<i32>,
+    Json(payload): Json<AdminUpdateUserRequest>,
+) -> Result<Json<AdminPlaygroundUserItem>, (StatusCode, Json<ApiError>)> {
+    let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let status = payload.status.trim().to_lowercase();
+    if !matches!(status.as_str(), "active" | "banned") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Status harus 'active' atau 'banned'.",
+        ));
+    }
+
+    let row = sqlx::query(
+        "UPDATE playground_users SET status = $1 WHERE id = $2
+         RETURNING id, email, name, avatar_url, status, created_at, last_login_at",
+    )
+    .bind(&status)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui status user."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "User Playground tidak ditemukan."));
+    };
+
+    if status == "banned" {
+        let _ = sqlx::query("DELETE FROM playground_sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&state.db)
+            .await;
+    }
+
+    let email: String = row.try_get("email").unwrap_or_default();
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "playground.user.status",
+        &admin_user,
+        &ip,
+        &format!("Ubah status user Playground '{email}' -> {status}"),
+    )
+    .await;
+
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    let last_login_at: DateTime<Utc> =
+        row.try_get("last_login_at").unwrap_or_else(|_| Utc::now());
+
+    Ok(Json(AdminPlaygroundUserItem {
+        id: row.try_get("id").unwrap_or(user_id),
+        email,
+        name: row.try_get("name").unwrap_or_default(),
+        avatar_url: row.try_get("avatar_url").unwrap_or_default(),
+        status,
+        created_at: created_at.to_rfc3339(),
+        last_login_at: last_login_at.to_rfc3339(),
+        posts_count: 0,
+        comments_count: 0,
+        reactions_given_count: 0,
+        reactions_received_count: 0,
+    }))
+}
+
+pub async fn admin_list_posts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminListPostsQuery>,
+) -> Result<Json<AdminListPostsResponse>, StatusCode> {
+    if crate::auth::verify_admin_request(&state, &headers)
+        .await
+        .is_none()
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let q_pattern = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
+
+    let rows = sqlx::query(
+        "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset, p.media_file_id, p.created_at,
+                u.name AS author_name, u.email AS author_email, u.avatar_url AS author_avatar_url, u.status AS author_status
+         FROM playground_posts p
+         JOIN playground_users u ON u.id = p.user_id
+         WHERE ($1::int IS NULL OR p.user_id = $1)
+           AND ($2::text IS NULL OR p.content_text ILIKE $2 OR u.name ILIKE $2 OR u.email ILIKE $2)
+         ORDER BY p.id DESC
+         LIMIT $3",
+    )
+    .bind(query.user_id)
+    .bind(q_pattern)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("admin list playground posts failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let post_ids: Vec<i32> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<i32, _>("id").ok())
+        .collect();
+
+    let breakdowns = load_reaction_breakdowns(&state.db, &post_ids).await;
+
+    let mut reactions_by_post: HashMap<i32, Vec<AdminReactionUserItem>> = HashMap::new();
+    let mut comments_by_post: HashMap<i32, Vec<AdminCommentItem>> = HashMap::new();
+
+    if !post_ids.is_empty() {
+        let rrows = sqlx::query(
+            "SELECT r.post_id, r.user_id, r.reaction_type, r.created_at,
+                    u.name, u.email, u.avatar_url
+             FROM playground_reactions r
+             JOIN playground_users u ON u.id = r.user_id
+             WHERE r.post_id = ANY($1)
+             ORDER BY r.created_at DESC",
+        )
+        .bind(&post_ids)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+
+        for rr in rrows {
+            let pid: i32 = rr.try_get("post_id").unwrap_or(0);
+            let created_at: DateTime<Utc> =
+                rr.try_get("created_at").unwrap_or_else(|_| Utc::now());
+            reactions_by_post
+                .entry(pid)
+                .or_default()
+                .push(AdminReactionUserItem {
+                    user_id: rr.try_get("user_id").unwrap_or(0),
+                    name: rr.try_get("name").unwrap_or_default(),
+                    email: rr.try_get("email").unwrap_or_default(),
+                    avatar_url: rr.try_get("avatar_url").unwrap_or_default(),
+                    reaction_type: rr.try_get("reaction_type").unwrap_or_default(),
+                    created_at: created_at.to_rfc3339(),
+                });
+        }
+
+        let crows = sqlx::query(
+            "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at,
+                    u.name AS author_name, u.email AS author_email, u.avatar_url AS author_avatar_url
+             FROM playground_comments c
+             JOIN playground_users u ON u.id = c.user_id
+             WHERE c.post_id = ANY($1)
+             ORDER BY c.created_at ASC, c.id ASC",
+        )
+        .bind(&post_ids)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+
+        for cr in crows {
+            let pid: i32 = cr.try_get("post_id").unwrap_or(0);
+            let created_at: DateTime<Utc> =
+                cr.try_get("created_at").unwrap_or_else(|_| Utc::now());
+            comments_by_post
+                .entry(pid)
+                .or_default()
+                .push(AdminCommentItem {
+                    id: cr.try_get("id").unwrap_or(0),
+                    post_id: pid,
+                    user_id: cr.try_get("user_id").unwrap_or(0),
+                    author_name: cr.try_get("author_name").unwrap_or_default(),
+                    author_email: cr.try_get("author_email").unwrap_or_default(),
+                    author_avatar_url: cr.try_get("author_avatar_url").unwrap_or_default(),
+                    content_text: cr.try_get("content_text").unwrap_or_default(),
+                    created_at: created_at.to_rfc3339(),
+                });
+        }
+    }
+
+    let base_url = state.public_base_url.trim_end_matches('/');
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: i32 = r.try_get("id").unwrap_or(0);
+        let media_file_id: String = r.try_get("media_file_id").unwrap_or_default();
+        let media_url = if media_file_id.is_empty() {
+            None
+        } else {
+            Some(format!("{base_url}/v1/media/{media_file_id}"))
+        };
+        let created_at: DateTime<Utc> = r.try_get("created_at").unwrap_or_else(|_| Utc::now());
+        let (reactions_count, reactions_breakdown) =
+            breakdowns.get(&id).cloned().unwrap_or_default();
+        let reactions_users = reactions_by_post.remove(&id).unwrap_or_default();
+        let comments = comments_by_post.remove(&id).unwrap_or_default();
+        let comments_count = comments.len() as i64;
+
+        items.push(AdminPlaygroundPostItem {
+            id,
+            post_type: r.try_get("post_type").unwrap_or_default(),
+            content_text: r.try_get("content_text").unwrap_or_default(),
+            style_preset: r.try_get("style_preset").unwrap_or_default(),
+            media_file_id,
+            media_url,
+            created_at: created_at.to_rfc3339(),
+            author: AdminAuthorInfo {
+                id: r.try_get("user_id").unwrap_or(0),
+                name: r.try_get("author_name").unwrap_or_default(),
+                email: r.try_get("author_email").unwrap_or_default(),
+                avatar_url: r.try_get("author_avatar_url").unwrap_or_default(),
+                status: r.try_get("author_status").unwrap_or_default(),
+            },
+            reactions_count,
+            reactions_breakdown,
+            reactions_users,
+            comments_count,
+            comments,
+        });
+    }
+
+    Ok(Json(AdminListPostsResponse {
+        count: items.len(),
+        items,
+    }))
+}
+
+pub async fn admin_delete_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(post_id): Path<i32>,
+) -> StatusCode {
+    let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+
+    let Ok(row) = sqlx::query("SELECT media_file_id FROM playground_posts WHERE id = $1")
+        .bind(post_id)
+        .fetch_optional(&state.db)
+        .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    };
+
+    let Some(row) = row else {
+        return StatusCode::NOT_FOUND;
+    };
+
+    let media_file_id: String = row.try_get("media_file_id").unwrap_or_default();
+    if sqlx::query("DELETE FROM playground_posts WHERE id = $1")
+        .bind(post_id)
+        .execute(&state.db)
+        .await
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+
+    if !media_file_id.is_empty() {
+        let _ = sqlx::query("DELETE FROM playground_media WHERE drive_file_id = $1")
+            .bind(&media_file_id)
+            .execute(&state.db)
+            .await;
+        crate::media::delete_drive_file_best_effort(&state, &media_file_id).await;
+    }
+
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "playground.post.moderated",
+        &admin_user,
+        &ip,
+        &format!("Admin menghapus post Playground #{post_id}"),
+    )
+    .await;
+
+    StatusCode::NO_CONTENT
+}
+
+pub async fn admin_delete_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(comment_id): Path<i32>,
+) -> StatusCode {
+    let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+
+    let Ok(res) = sqlx::query("DELETE FROM playground_comments WHERE id = $1")
+        .bind(comment_id)
+        .execute(&state.db)
+        .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    };
+
+    if res.rows_affected() == 0 {
+        return StatusCode::NOT_FOUND;
+    }
+
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "playground.comment.moderated",
+        &admin_user,
+        &ip,
+        &format!("Admin menghapus komentar Playground #{comment_id}"),
+    )
+    .await;
+
+    StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_null_bytes_and_excess_length() {
+        assert!(sanitize_plain_text("hello\0world", 100, false).is_err());
+        assert!(sanitize_plain_text("   \n\t  ", 100, false).is_err());
+        assert!(sanitize_plain_text("abcdef", 5, false).is_err());
+        let cleaned = sanitize_plain_text("Halo\r\n\r\n\r\n\r\nDunia\x07!", 100, false).unwrap();
+        assert_eq!(cleaned, "Halo\n\nDunia!");
+    }
+
+    #[test]
+    fn validates_magic_bytes_strictly() {
+        assert_eq!(detect_image_magic_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(("image/jpeg", "jpg")));
+        assert_eq!(
+            detect_image_magic_mime(b"\x89PNG\r\n\x1a\nxxxx"),
+            Some(("image/png", "png"))
+        );
+        assert_eq!(detect_image_magic_mime(b"GIF89a..."), Some(("image/gif", "gif")));
+        assert_eq!(detect_image_magic_mime(b"RIFF1234WEBP"), Some(("image/webp", "webp")));
+        assert_eq!(detect_image_magic_mime(b"<svg><script>alert(1)</script></svg>"), None);
+    }
+
+    #[test]
+    fn sanitizes_avatar_urls() {
+        assert_eq!(
+            sanitize_avatar_url("https://lh3.googleusercontent.com/a/abc"),
+            "https://lh3.googleusercontent.com/a/abc"
+        );
+        assert_eq!(sanitize_avatar_url("javascript:alert(1)"), "");
+        assert_eq!(sanitize_avatar_url("http://insecure.example.com/a.png"), "");
+    }
+}

@@ -112,6 +112,64 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         )",
         "CREATE INDEX IF NOT EXISTS idx_docs_sections_order
             ON docs_sections(sort_order ASC, id ASC)",
+        "CREATE TABLE IF NOT EXISTS playground_users (
+            id SERIAL PRIMARY KEY,
+            google_sub TEXT UNIQUE NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            avatar_url TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_login_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE TABLE IF NOT EXISTS playground_sessions (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_playground_sessions_expires
+            ON playground_sessions(expires_at)",
+        "CREATE TABLE IF NOT EXISTS playground_media (
+            id SERIAL PRIMARY KEY,
+            drive_file_id TEXT UNIQUE NOT NULL,
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            mime_type TEXT NOT NULL,
+            size_bytes BIGINT NOT NULL,
+            attached_post_id INTEGER,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_playground_media_user_created
+            ON playground_media(user_id, created_at DESC)",
+        "CREATE TABLE IF NOT EXISTS playground_posts (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            post_type TEXT NOT NULL,
+            content_text TEXT NOT NULL DEFAULT '',
+            style_preset TEXT NOT NULL DEFAULT '',
+            media_file_id TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_playground_posts_created
+            ON playground_posts(created_at DESC, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_playground_posts_user_created
+            ON playground_posts(user_id, created_at DESC)",
+        "CREATE TABLE IF NOT EXISTS playground_reactions (
+            post_id INTEGER NOT NULL REFERENCES playground_posts(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            reaction_type TEXT NOT NULL DEFAULT 'like',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (post_id, user_id)
+        )",
+        "CREATE TABLE IF NOT EXISTS playground_comments (
+            id SERIAL PRIMARY KEY,
+            post_id INTEGER NOT NULL REFERENCES playground_posts(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            content_text TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_playground_comments_post_created
+            ON playground_comments(post_id, created_at ASC)",
     ];
 
     for sql in statements {
