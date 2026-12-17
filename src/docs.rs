@@ -427,8 +427,9 @@ fn default_seed_docs() -> Vec<SeedDoc> {
 
 | Layanan | Domain | Hosting / Runtime | Fungsi Utama |
 |---|---|---|---|
-| **Web Portfolio & Tools** | `https://www.idebox.my.id` | GitHub Pages (Static SPA) | Portofolio, 60+ Developer Tools, Tech News, Docs, & Admin Dashboard |
-| **Backend API** | `https://api.idebox.my.id` | VPS — Rust (`idebox-api` Quadlet) | REST API CMS, Docs, Live SSL/DNS/HTTP, Webhook Bin, Shortener, Secret Share, Auth |
+| **Web Portfolio & Tools** | `https://www.idebox.my.id` | GitHub Pages (Static SPA) | Portofolio, 90 Developer Tools, Tech News, Docs, & Admin Dashboard |
+| **Idebox Playground** | `https://playground.idebox.my.id` | VPS — Bun + Vue 3 (`idebox-playground`) | Social feed (teks, styled text, foto Google Drive), Google Sign-In, reaction & komentar |
+| **Backend API** | `https://api.idebox.my.id` | VPS — Rust (`idebox-api` Quadlet) | REST API CMS, Docs, Playground, Live SSL/DNS/HTTP, Webhook Bin, Shortener, Secret Share, Auth |
 | **Analytics** | `https://analytics.idebox.my.id` | VPS — Umami (Podman Quadlet) | Web analytics ramah privasi tanpa cookie tracking |
 | **Status & Monitoring** | `https://status.idebox.my.id` | VPS — Uptime Kuma v2 (Podman) | Pemantauan uptime & latency layanan secara real-time |
 | **Mock API & UI** | `https://mock.idebox.my.id` | VPS — Mockoon CLI + Node UI | Mock REST API & editor visual (`/_ui/`) dengan auth ke `idebox-api` |
@@ -545,7 +546,8 @@ Panel manajemen terpusat yang dilindungi autentikasi Argon2id + session token:
 - **Inbox Pesan**: Baca & hapus pesan kontak masuk.
 - **Activity Logs**: Pantau riwayat login, perubahan konten, & insiden keamanan.
 - **Users & Akses**: Kelola akun admin/editor dan hak akses (termasuk integrasi Mockoon UI).
-- **Konten Situs (Hero, Tentang, Proyek, Blog, Kontak)**: Edit langsung lalu klik **Simpan Perubahan** ke PostgreSQL.
+- **Playground Monitor**: Pantau user Google yang login (foto profil, email, status), jumlah & daftar siapa saja yang memberi reaction/like, daftar komentar, blokir/aktifkan user, serta hapus post/komentar.
+- **Konten Situs & Menu Dropdown**: Edit Hero, Tentang, Proyek, Blog, Kontak, serta kelompokkan menu navigasi ke dalam grup dropdown (seperti grup **Idebox**: Tools, News, Docs, Playground).
 - **Docs Management**: Tambah, edit (dengan preview Markdown), atur urutan, sembunyikan/publish, atau hapus section dokumentasi."#,
         },
         SeedDoc {
@@ -1011,6 +1013,59 @@ systemctl restart idebox-api
 ### Cara Pakai di Dashboard (`/_manage-data`)
 - Buka tab **Media Drive** untuk mengunggah file umum, mencari, *rename*, menyalin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau menghapus file.
 - Gunakan tombol **Upload** langsung di sebelah field **Gambar Hero**, **Gambar Proyek**, **Gambar Blog**, atau **Favicon URL** (di tab **Kontak, Menu & Footer**), lalu klik **Simpan Perubahan**."#,
+        },
+        SeedDoc {
+            slug: "idebox-playground",
+            title: "Idebox Playground (Social Feed, Google Sign-In & Moderasi)",
+            category: "Fitur",
+            badge: "SOCIAL",
+            summary: "Ruang sosial media di https://playground.idebox.my.id yang berjalan dengan Bun, login akun Google, foto ke Google Drive, reaction, komentar editable, proteksi anti-spam/anti-injection, dan monitoring di Admin Dashboard.",
+            sort_order: 48,
+            content_md: r#"**Idebox Playground** ([`https://playground.idebox.my.id`](https://playground.idebox.my.id)) adalah aplikasi web terpisah berbasis **Bun + Vue 3 + Vite + Tailwind CSS** yang mewarisi sistem desain *dark/light mode* serta konfigurasi navigasi grup dropdown dari portofolio (`GET /v1/site/config`).
+
+### Fitur Utama
+
+1. **Akses Publik Read-Only + Wajib Login Google untuk Interaksi**
+   - Pengunjung tanpa login dapat membaca seluruh feed dan komentar secara publik (*read-only*).
+   - Untuk membuat postingan, memberi reaction, atau berkomentar, pengguna wajib login menggunakan **akun Google** (`POST /v1/auth/google` via Google Identity Services).
+   - Data akun user sosial disimpan terpisah di tabel `playground_users` & `playground_sessions` sehingga **terisolasi total** dari tabel `admin_users`.
+2. **Tiga Mode Postingan**
+   - **Teks:** Status teks biasa hingga 2.000 karakter.
+   - **Styled Text (ala Facebook):** Kartu status berwarna (maks 220 karakter) dengan 6 preset tema tervalidasi (`ocean`, `sunset`, `emerald`, `violet`, `midnight`, `coral`).
+   - **Foto / Gambar:** Upload gambar (JPG, PNG, WebP, GIF, maks 5 MB) melalui `POST /v1/playground/media/upload` yang langsung tersimpan ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID` atau fallback `GDRIVE_FOLDER_ID`). Saat post dihapus, file di Google Drive ikut dihapus.
+3. **Reaction & Komentar (Bisa Edit & Hapus)**
+   - 5 tipe reaction (`like`, `love`, `haha`, `wow`, `fire`) — 1 user per post, dapat di-toggle atau diganti.
+   - Komentar dapat ditambah (`POST`), **diedit inline** oleh penulisnya (`PATCH /v1/playground/comments/{id}` dengan penanda `(diedit)`), dan dihapus oleh penulis komentar atau pemilik post (`DELETE`).
+4. **Proteksi Anti-Spam & Anti-Injection**
+   - **Rate Limiting:** Pembatasan per `user_id` dan IP (cooldown post 20 detik / maks 10 per jam; cooldown komentar 5 detik / maks 30 per jam; cooldown edit 3 detik; upload maks 12 per jam & 20 gambar per hari).
+   - **Deteksi Duplikat:** Menolak teks post atau komentar yang persis sama dalam rentang waktu singkat.
+   - **Anti-Injection:** Seluruh teks disanitasi (`sanitize_plain_text`, menolak null-byte & kontrol karakter) dan dirender tanpa `v-html`; upload media memeriksa **magic bytes** file asli (menolak SVG/HTML); preset styled text divalidasi terhadap allowlist; `media_file_id` divalidasi kepemilikannya (anti-IDOR).
+5. **Monitoring & Moderasi di Admin Dashboard (`/_manage-data` → tab `Playground`)**
+   - Melihat daftar seluruh user Google yang login (foto profil, nama, email, status aktif/diblokir, jumlah post, like diterima/diberikan, jumlah komentar).
+   - Memfilter post berdasarkan user atau kata kunci, melihat **siapa saja yang memberi like/reaction** beserta foto profil & email-nya, melihat seluruh isi komentar, memblokir/mengaktifkan akun user, serta menghapus post/komentar.
+
+### Endpoint API Playground (`api.idebox.my.id`)
+
+| Method | Endpoint | Akses | Fungsi |
+|---|---|---|---|
+| `GET` | `/v1/auth/google/config` | Publik | Cek status & `client_id` Google Sign-In |
+| `POST` | `/v1/auth/google` | Publik | Verifikasi `id_token` Google & terbitkan session token |
+| `GET` | `/v1/auth/google/me` | Google User | Info profil user yang sedang login |
+| `POST` | `/v1/auth/google/logout` | Google User | Hapus sesi login Google aktif |
+| `GET` | `/v1/playground/posts` | Publik | Daftar feed (cursor pagination, breakdown reaction) |
+| `POST` | `/v1/playground/media/upload` | Google User | Upload gambar (maks 5 MB, magic bytes check) ke Google Drive |
+| `POST` | `/v1/playground/posts` | Google User | Buat post baru (`text`, `styled_text`, `image`) |
+| `DELETE` | `/v1/playground/posts/{id}` | Pemilik Post | Hapus post & file Google Drive terkait |
+| `POST` | `/v1/playground/posts/{id}/react` | Google User | Toggle / ganti reaction pada post |
+| `GET` | `/v1/playground/posts/{id}/comments` | Publik | Daftar komentar pada suatu post |
+| `POST` | `/v1/playground/posts/{id}/comments` | Google User | Tambah komentar baru |
+| `PATCH` | `/v1/playground/comments/{id}` | Pemilik Komentar | Perbarui isi komentar |
+| `DELETE` | `/v1/playground/comments/{id}` | Pemilik Komentar / Post | Hapus komentar |
+| `GET` | `/v1/playground/admin/users` | Admin | Daftar user Google + statistik aktivitas |
+| `PATCH` | `/v1/playground/admin/users/{id}` | Admin | Ubah status user (`active` / `banned`) |
+| `GET` | `/v1/playground/admin/posts` | Admin | Daftar post lengkap + daftar user yang react & komentar |
+| `DELETE` | `/v1/playground/admin/posts/{id}` | Admin | Moderasi hapus post |
+| `DELETE` | `/v1/playground/admin/comments/{id}` | Admin | Moderasi hapus komentar |"#,
         },
     ]
 }

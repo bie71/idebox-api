@@ -19,6 +19,8 @@ Runs isolated inside a **Podman Quadlet** container behind **Caddy** auto-HTTPS 
 | **Activity & Security Logs** | Mencatat riwayat aktivitas & keamanan (login sukses/gagal/rate-limit, pesan masuk, spam honeypot, penghapusan pesan, pembuatan & penghancuran burn secret) ke PostgreSQL (maks 500 log terbaru) untuk dipantau dari `/_manage-data`. |
 | **Burn-After-Reading Secret Share** | Berbagi data sensitif (`.env`, API key, password server/DB) lewat **link sekali baca**. Teks dienkripsi **AES-256-GCM di browser** (Zero-Knowledge, kunci hanya ada di `#fragment` URL), server hanya menyimpan ciphertext di PostgreSQL dan **langsung menghapusnya secara atomik** (`DELETE ... RETURNING`) begitu dibuka 1 kali atau saat TTL habis. |
 | **Google Drive Media Storage & CRUD** | Upload, list, cari, rename, hapus, dan proxy-stream file umum apa saja (gambar, favicon, icon, SVG, PDF, arsip — configurable via `MAX_UPLOAD_MB` hingga **1024 MB / 1 GB** dengan streaming Resumable Upload agar hemat RAM) yang disimpan ke Google Drive via OAuth2 Refresh Token dan disajikan lewat `https://api.idebox.my.id/v1/media/{id}` (bebas CORS/hotlink). |
+| **Idebox Playground API (Google Sign-In + Social Feed)** | Backend sosial media untuk [`https://playground.idebox.my.id`](https://playground.idebox.my.id): login akun Google (`id_token`), posting `text` / `styled_text` / `image` (tersimpan di Google Drive dengan validasi magic bytes), 5 reaction, komentar (create, edit `PATCH`, delete), proteksi anti-spam (rate limit + deteksi duplikat) & anti-injection, serta endpoint monitoring/moderasi untuk Admin Dashboard. |
+| **CMS Config & Docs Management** | Menyimpan konfigurasi konten situs & menu dropdown (`site_config` JSONB) serta dokumentasi Markdown (`/v1/docs`) di PostgreSQL agar dapat dikelola penuh dari `/_manage-data`. |
 
 ---
 
@@ -85,6 +87,21 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 - `PATCH /v1/media/{id}` — Mengubah nama (`name`) atau deskripsi (`description`) file di Google Drive (admin).
 - `DELETE /v1/media/{id}` — Menghapus permanen file dari Google Drive (admin).
 
+### 11. Idebox Playground (Google Sign-In, Social Feed & Admin Moderation)
+- `GET /v1/auth/google/config` — Status konfigurasi & `client_id` Google Sign-In.
+- `POST /v1/auth/google` — Verifikasi Google `id_token` (`email_verified`), upsert `playground_users`, & kembalikan session token `pg_*`.
+- `GET /v1/auth/google/me` & `POST /v1/auth/google/logout` — Profil & logout sesi user Playground.
+- `GET /v1/playground/posts` — Feed publik (*read-only*, cursor pagination, breakdown reaction).
+- `POST /v1/playground/media/upload` — Upload foto Playground (maks 5 MB, cek magic bytes JPG/PNG/WebP/GIF, kuota 20/hari) ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID`).
+- `POST /v1/playground/posts` & `DELETE /v1/playground/posts/{id}` — Buat post (`text`, `styled_text`, `image`) atau hapus post beserta file Google Drive-nya (anti-spam rate limit & deteksi duplikat).
+- `POST /v1/playground/posts/{id}/react` — Toggle / ganti reaction (`like`, `love`, `haha`, `wow`, `fire`).
+- `GET /v1/playground/posts/{id}/comments`, `POST /v1/playground/posts/{id}/comments`, `PATCH /v1/playground/comments/{id}`, `DELETE /v1/playground/comments/{id}` — Baca, tambah, edit komentar pemilik, dan hapus komentar.
+- `GET /v1/playground/admin/users`, `PATCH /v1/playground/admin/users/{id}`, `GET /v1/playground/admin/posts`, `DELETE /v1/playground/admin/posts/{id}`, `DELETE /v1/playground/admin/comments/{id}` — Monitoring user (avatar, email, statistik like/komentar, siapa saja yang react/comment) & moderasi (admin).
+
+### 12. Site Config CMS & Dokumentasi
+- `GET /v1/site/config`, `PUT /v1/site/config`, `DELETE /v1/site/config` — Baca/simpan/reset konfigurasi situs & grup menu navigasi (`JSONB`).
+- `GET /v1/docs`, `POST /v1/docs`, `PUT /v1/docs/{id}`, `DELETE /v1/docs/{id}`, `POST /v1/docs/reset-defaults` — Manajemen konten halaman `/docs`.
+
 ### 7. Burn-After-Reading Secret Share (PostgreSQL, Zero-Knowledge)
 - `POST /v1/secret`
   - Body JSON: `{"ciphertext": "<base64url>", "iv": "<base64url>", "ttl_seconds": 3600}` (TTL 60 detik – 7 hari, max 96 KB).
@@ -124,7 +141,9 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 | `GDRIVE_CLIENT_ID` | Tidak | - | Google Cloud OAuth 2.0 Client ID untuk fitur Media Drive CRUD |
 | `GDRIVE_CLIENT_SECRET` | Tidak | - | Google Cloud OAuth 2.0 Client Secret |
 | `GDRIVE_REFRESH_TOKEN` | Tidak | - | OAuth 2.0 Refresh Token akun Google Drive tujuan |
-| `GDRIVE_FOLDER_ID` | Tidak | - | ID folder Google Drive tujuan penyimpanan file upload (opsional) |
+| `GDRIVE_FOLDER_ID` | Tidak | - | ID folder Google Drive tujuan penyimpanan file upload media admin (opsional) |
+| `GDRIVE_PLAYGROUND_FOLDER_ID` | Tidak | - | ID folder Google Drive khusus upload foto Idebox Playground (fallback ke `GDRIVE_FOLDER_ID`) |
+| `GOOGLE_OAUTH_CLIENT_ID` | Tidak | `GDRIVE_CLIENT_ID` | Google Cloud OAuth 2.0 Web Client ID untuk verifikasi Google Sign-In Playground |
 | `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB) |
 
 ---
