@@ -17,8 +17,10 @@ mod ssrf;
 mod vps;
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header, HeaderValue, Method},
+    middleware::{self, Next},
+    response::Response,
     routing::{any, delete, get, patch, post},
     Json, Router,
 };
@@ -76,6 +78,15 @@ async fn index() -> Json<IndexResponse> {
         service: "idebox-api",
         status: "ok",
     })
+}
+
+async fn no_store_cache(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    res
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -312,14 +323,9 @@ async fn main() {
         )
         .route("/v1/auth/google/config", get(playground::google_auth_config))
         .route("/v1/auth/google", post(playground::google_login))
-        .route("/v1/auth/google/me", get(playground::google_me))
         .route("/v1/auth/google/logout", post(playground::google_logout))
         .route("/v1/playground/profile", patch(playground::update_profile))
         .route("/v1/playground/account", delete(playground::close_account))
-        .route(
-            "/v1/playground/posts",
-            get(playground::list_posts).post(playground::create_post),
-        )
         .route(
             "/v1/playground/posts/{id}",
             patch(playground::update_post_visibility).delete(playground::delete_post),
@@ -353,14 +359,6 @@ async fn main() {
             post(playground::toggle_reaction),
         )
         .route(
-            "/v1/playground/posts/{id}/comments",
-            get(playground::list_comments).post(playground::create_comment),
-        )
-        .route(
-            "/v1/playground/comments/{id}",
-            patch(playground::update_comment).delete(playground::delete_comment),
-        )
-        .route(
             "/v1/playground/admin/users",
             get(playground::admin_list_users),
         )
@@ -383,8 +381,30 @@ async fn main() {
         .route("/v1/admin/vps/status", get(vps::get_vps_status))
         .layer(RequestBodyLimitLayer::new(128 * 1024));
 
+    let no_store_router = Router::new()
+        .route("/v1/auth/google/me", get(playground::google_me))
+        .route(
+            "/v1/playground/settings",
+            axum::routing::put(playground::update_settings),
+        )
+        .route(
+            "/v1/playground/posts",
+            get(playground::list_posts).post(playground::create_post),
+        )
+        .route(
+            "/v1/playground/posts/{id}/comments",
+            get(playground::list_comments).post(playground::create_comment),
+        )
+        .route(
+            "/v1/playground/comments/{id}",
+            patch(playground::update_comment).delete(playground::delete_comment),
+        )
+        .layer(RequestBodyLimitLayer::new(128 * 1024))
+        .route_layer(middleware::from_fn(no_store_cache));
+
     let app = Router::new()
         .merge(api_router)
+        .merge(no_store_router)
         .merge(proxy_router)
         .merge(upload_router)
         .merge(playground_upload_router)

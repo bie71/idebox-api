@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -45,6 +45,7 @@ pub type PlaygroundRateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
 pub struct PlaygroundUserInfo {
     pub id: i32,
     pub email: String,
+    pub email_visibility: String,
     pub name: String,
     pub avatar_url: String,
     pub status: String,
@@ -56,6 +57,8 @@ pub struct PublicAuthor {
     pub id: i32,
     pub name: String,
     pub avatar_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -98,6 +101,11 @@ pub struct UpdateProfileRequest {
 pub struct UpdateProfileResponse {
     pub ok: bool,
     pub user: PlaygroundUserInfo,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateSettingsRequest {
+    pub email_visibility: String,
 }
 
 #[derive(Serialize)]
@@ -372,6 +380,14 @@ fn normalize_visibility(raw: &str) -> Option<&'static str> {
         .find(|allowed| *allowed == v)
 }
 
+fn normalize_email_visibility(raw: &str) -> Option<&'static str> {
+    let v = raw.trim().to_lowercase();
+    ALLOWED_VISIBILITIES
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == v)
+}
+
 fn normalize_text_style(raw: &str) -> Option<&'static str> {
     let v = raw.trim().to_lowercase();
     if v.is_empty() {
@@ -446,6 +462,37 @@ async fn can_view_post(
             Some(vid) => are_mutual_friends(pool, author_id, vid).await,
             None => false,
         },
+        _ => false,
+    }
+}
+
+async fn load_accepted_friend_ids(pool: &PgPool, viewer_id: i32) -> HashSet<i32> {
+    let rows = sqlx::query_scalar::<_, i32>(
+        "SELECT CASE WHEN requester_id = $1 THEN addressee_id ELSE requester_id END
+         FROM playground_friendships
+         WHERE status = 'accepted' AND (requester_id = $1 OR addressee_id = $1)",
+    )
+    .bind(viewer_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().collect()
+}
+
+fn can_view_email(
+    author_id: i32,
+    author_visibility: &str,
+    viewer_id: Option<i32>,
+    viewer_friend_ids: &HashSet<i32>,
+) -> bool {
+    match author_visibility {
+        "public" => true,
+        "friends" => match viewer_id {
+            Some(vid) if vid == author_id => true,
+            Some(_) => viewer_friend_ids.contains(&author_id),
+            None => false,
+        },
+        "private" => viewer_id == Some(author_id),
         _ => false,
     }
 }
@@ -597,7 +644,7 @@ pub async fn verify_playground_user(
     }
 
     let row = sqlx::query(
-        "SELECT u.id, u.email, u.name, u.avatar_url, u.status, u.created_at
+        "SELECT u.id, u.email, u.email_visibility, u.name, u.avatar_url, u.status, u.created_at
          FROM playground_sessions s
          JOIN playground_users u ON u.id = s.user_id
          WHERE s.token = $1 AND s.expires_at > NOW()",
@@ -616,6 +663,9 @@ pub async fn verify_playground_user(
     Some(PlaygroundUserInfo {
         id: row.try_get("id").unwrap_or(0),
         email: row.try_get("email").unwrap_or_default(),
+        email_visibility: row
+            .try_get("email_visibility")
+            .unwrap_or_else(|_| "private".to_string()),
         name: row.try_get("name").unwrap_or_default(),
         avatar_url: row.try_get("avatar_url").unwrap_or_default(),
         status,
@@ -759,7 +809,7 @@ pub async fn google_login(
                ELSE playground_users.avatar_url
              END,
              last_login_at = NOW()
-         RETURNING id, email, name, avatar_url, status, created_at",
+         RETURNING id, email, email_visibility, name, avatar_url, status, created_at",
     )
     .bind(sub)
     .bind(&email)
@@ -801,6 +851,9 @@ pub async fn google_login(
     let user = PlaygroundUserInfo {
         id: user_id,
         email: row.try_get("email").unwrap_or(email),
+        email_visibility: row
+            .try_get("email_visibility")
+            .unwrap_or_else(|_| "private".to_string()),
         name: row.try_get("name").unwrap_or(name),
         avatar_url: row.try_get("avatar_url").unwrap_or(avatar_url),
         status,
@@ -1084,6 +1137,7 @@ pub async fn list_posts(
         "SELECT p.id, p.user_id, p.post_type, p.content_text, p.style_preset,
                 p.text_style, p.text_align, p.visibility, p.media_file_id, p.created_at,
                 u.name AS author_name, u.avatar_url AS author_avatar_url,
+                u.email AS author_email, u.email_visibility AS author_email_visibility,
                 (SELECT COUNT(*)::bigint FROM playground_comments c WHERE c.post_id = p.id) AS comments_count
          FROM playground_posts p
          JOIN playground_users u ON u.id = p.user_id
@@ -1140,6 +1194,10 @@ pub async fn list_posts(
         .collect();
 
     let breakdowns = load_reaction_breakdowns(&state.db, &post_ids).await;
+    let viewer_friend_ids = match viewer_id {
+        Some(vid) => load_accepted_friend_ids(&state.db, vid).await,
+        None => HashSet::new(),
+    };
 
     let mut viewer_reactions: HashMap<i32, String> = HashMap::new();
     if let (Some(vid), false) = (viewer_id, post_ids.is_empty()) {
@@ -1174,6 +1232,20 @@ pub async fn list_posts(
         let (reactions_count, reactions_breakdown) =
             breakdowns.get(&id).cloned().unwrap_or_default();
         let is_owner = viewer_id == Some(author_id);
+        let author_email: String = r.try_get("author_email").unwrap_or_default();
+        let author_email_visibility: String = r
+            .try_get("author_email_visibility")
+            .unwrap_or_else(|_| "private".to_string());
+        let visible_email = if can_view_email(
+            author_id,
+            &author_email_visibility,
+            viewer_id,
+            &viewer_friend_ids,
+        ) {
+            Some(author_email)
+        } else {
+            None
+        };
 
         items.push(PublicPostItem {
             id,
@@ -1194,6 +1266,7 @@ pub async fn list_posts(
                 id: author_id,
                 name: r.try_get("author_name").unwrap_or_default(),
                 avatar_url: r.try_get("author_avatar_url").unwrap_or_default(),
+                email: visible_email,
             },
             reactions_count,
             reactions_breakdown,
@@ -1423,6 +1496,16 @@ pub async fn create_post(
                 id: user.id,
                 name: user.name,
                 avatar_url: user.avatar_url,
+                email: if can_view_email(
+                    user.id,
+                    &user.email_visibility,
+                    Some(user.id),
+                    &HashSet::new(),
+                ) {
+                    Some(user.email.clone())
+                } else {
+                    None
+                },
             },
             reactions_count: 0,
             reactions_breakdown: ReactionBreakdown::default(),
@@ -1761,7 +1844,8 @@ pub async fn list_comments(
 
     let rows = sqlx::query(
         "SELECT c.id, c.post_id, c.user_id, c.content_text, c.created_at, c.updated_at,
-                u.name AS author_name, u.avatar_url AS author_avatar_url
+                u.name AS author_name, u.avatar_url AS author_avatar_url,
+                u.email AS author_email, u.email_visibility AS author_email_visibility
          FROM playground_comments c
          JOIN playground_users u ON u.id = c.user_id
          WHERE c.post_id = $1 AND u.status = 'active'
@@ -1773,6 +1857,11 @@ pub async fn list_comments(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    let viewer_friend_ids = match viewer_id {
+        Some(vid) => load_accepted_friend_ids(&state.db, vid).await,
+        None => HashSet::new(),
+    };
+
     let items: Vec<PublicCommentItem> = rows
         .into_iter()
         .map(|r| {
@@ -1780,6 +1869,20 @@ pub async fn list_comments(
             let created_at: DateTime<Utc> =
                 r.try_get("created_at").unwrap_or_else(|_| Utc::now());
             let updated_at: Option<DateTime<Utc>> = r.try_get("updated_at").ok().flatten();
+            let author_email: String = r.try_get("author_email").unwrap_or_default();
+            let author_email_visibility: String = r
+                .try_get("author_email_visibility")
+                .unwrap_or_else(|_| "private".to_string());
+            let visible_email = if can_view_email(
+                author_id,
+                &author_email_visibility,
+                viewer_id,
+                &viewer_friend_ids,
+            ) {
+                Some(author_email)
+            } else {
+                None
+            };
             PublicCommentItem {
                 id: r.try_get("id").unwrap_or(0),
                 post_id: r.try_get("post_id").unwrap_or(post_id),
@@ -1790,6 +1893,7 @@ pub async fn list_comments(
                     id: author_id,
                     name: r.try_get("author_name").unwrap_or_default(),
                     avatar_url: r.try_get("author_avatar_url").unwrap_or_default(),
+                    email: visible_email,
                 },
                 can_edit: viewer_id == Some(author_id),
                 can_delete: viewer_id == Some(author_id) || viewer_id == Some(post_owner_id),
@@ -1906,6 +2010,16 @@ pub async fn create_comment(
                 id: user.id,
                 name: user.name,
                 avatar_url: user.avatar_url,
+                email: if can_view_email(
+                    user.id,
+                    &user.email_visibility,
+                    Some(user.id),
+                    &HashSet::new(),
+                ) {
+                    Some(user.email.clone())
+                } else {
+                    None
+                },
             },
             can_edit: true,
             can_delete: true,
@@ -1990,6 +2104,16 @@ pub async fn update_comment(
             id: user.id,
             name: user.name,
             avatar_url: user.avatar_url,
+            email: if can_view_email(
+                user.id,
+                &user.email_visibility,
+                Some(user.id),
+                &HashSet::new(),
+            ) {
+                Some(user.email.clone())
+            } else {
+                None
+            },
         },
         can_edit: true,
         can_delete: true,
@@ -2789,7 +2913,7 @@ pub async fn update_profile(
         "UPDATE playground_users
          SET name = $1, custom_name = TRUE
          WHERE id = $2 AND status = 'active'
-         RETURNING id, email, name, avatar_url, status, created_at",
+         RETURNING id, email, email_visibility, name, avatar_url, status, created_at",
     )
     .bind(&name)
     .bind(user.id)
@@ -2818,9 +2942,85 @@ pub async fn update_profile(
         user: PlaygroundUserInfo {
             id: row.try_get("id").unwrap_or(user.id),
             email,
+            email_visibility: row
+                .try_get("email_visibility")
+                .unwrap_or_else(|_| user.email_visibility.clone()),
             name: row.try_get("name").unwrap_or(name),
             avatar_url: row.try_get("avatar_url").unwrap_or(user.avatar_url),
             status: row.try_get("status").unwrap_or_else(|_| "active".to_string()),
+            created_at: created_at.to_rfc3339(),
+        },
+    }))
+}
+
+pub async fn update_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateSettingsRequest>,
+) -> Result<Json<UpdateProfileResponse>, (StatusCode, Json<ApiError>)> {
+    let Some(user) = verify_playground_user(&state, &headers).await else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("settings:user:{}", user.id),
+        Duration::from_secs(3600),
+        15,
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let email_visibility = normalize_email_visibility(&payload.email_visibility).ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "Privasi email harus 'public', 'friends', atau 'private'.",
+        )
+    })?;
+
+    let row = sqlx::query(
+        "UPDATE playground_users
+         SET email_visibility = $1
+         WHERE id = $2 AND status = 'active'
+         RETURNING id, email, email_visibility, name, avatar_url, status, created_at",
+    )
+    .bind(email_visibility)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui pengaturan."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "Pengguna tidak ditemukan."));
+    };
+
+    let ip = extract_client_ip(&headers);
+    crate::logs::record_log(
+        &state.db,
+        "playground.settings.updated",
+        &format!("user_id:{}", user.id),
+        &ip,
+        &format!("User memperbarui privasi email menjadi {email_visibility}"),
+    )
+    .await;
+
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    Ok(Json(UpdateProfileResponse {
+        ok: true,
+        user: PlaygroundUserInfo {
+            id: row.try_get("id").unwrap_or(user.id),
+            email: row.try_get("email").unwrap_or(user.email),
+            email_visibility: row
+                .try_get("email_visibility")
+                .unwrap_or_else(|_| email_visibility.to_string()),
+            name: row.try_get("name").unwrap_or(user.name),
+            avatar_url: row.try_get("avatar_url").unwrap_or(user.avatar_url),
+            status: row
+                .try_get("status")
+                .unwrap_or_else(|_| "active".to_string()),
             created_at: created_at.to_rfc3339(),
         },
     }))
@@ -2968,7 +3168,7 @@ pub async fn upload_profile_avatar(
         "UPDATE playground_users
          SET avatar_url = $1, avatar_file_id = $2, custom_avatar = TRUE
          WHERE id = $3 AND status = 'active'
-         RETURNING id, email, name, avatar_url, status, created_at",
+         RETURNING id, email, email_visibility, name, avatar_url, status, created_at",
     )
     .bind(&avatar_url)
     .bind(&drive_file_id)
@@ -3005,6 +3205,9 @@ pub async fn upload_profile_avatar(
         user: PlaygroundUserInfo {
             id: row.try_get("id").unwrap_or(user.id),
             email,
+            email_visibility: row
+                .try_get("email_visibility")
+                .unwrap_or_else(|_| user.email_visibility.clone()),
             name: row.try_get("name").unwrap_or(user.name),
             avatar_url: row.try_get("avatar_url").unwrap_or(avatar_url),
             status: row.try_get("status").unwrap_or_else(|_| "active".to_string()),
@@ -3114,6 +3317,28 @@ mod tests {
         assert_eq!(normalize_visibility(" FRIENDS "), Some("friends"));
         assert_eq!(normalize_visibility("private"), Some("private"));
         assert_eq!(normalize_visibility("unlisted"), None);
+
+        assert_eq!(normalize_email_visibility(" PUBLIC "), Some("public"));
+        assert_eq!(normalize_email_visibility("friends"), Some("friends"));
+        assert_eq!(normalize_email_visibility(""), None);
+        assert_eq!(normalize_email_visibility("unlisted"), None);
+
+        // viewer_friend_ids = daftar teman milik VIEWER; yang dicek adalah author_id
+        let author_is_viewer_friend: HashSet<i32> = [5].into_iter().collect();
+        let not_friend = HashSet::new();
+        // public: siapa pun, termasuk anonim
+        assert!(can_view_email(5, "public", None, &not_friend));
+        // private: hanya pemilik
+        assert!(can_view_email(5, "private", Some(5), &not_friend));
+        assert!(!can_view_email(5, "private", Some(9), &not_friend));
+        assert!(!can_view_email(5, "private", None, &not_friend));
+        // friends: pemilik atau author ada di daftar teman viewer
+        assert!(can_view_email(5, "friends", Some(5), &not_friend));
+        assert!(can_view_email(5, "friends", Some(7), &author_is_viewer_friend));
+        assert!(!can_view_email(5, "friends", Some(9), &not_friend));
+        assert!(!can_view_email(5, "friends", None, &author_is_viewer_friend));
+        // nilai tak dikenal tidak pernah membocorkan email
+        assert!(!can_view_email(5, "unlisted", Some(5), &author_is_viewer_friend));
 
         assert_eq!(normalize_text_style(""), Some("classic"));
         assert_eq!(normalize_text_style("script"), Some("script"));

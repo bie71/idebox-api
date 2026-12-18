@@ -1038,6 +1038,7 @@ systemctl restart idebox-api
    - **Teman Mutual:** Hanya penulis dan pengguna yang saling terhubung sebagai teman mutual (request + accept) yang dapat melihat, memberi reaction, atau berkomentar.
    - **Hanya Saya (`private`):** Hanya terlihat oleh pemilik postingan (dan moderasi Admin Dashboard). Gambar berstatus `private` **tidak dibuat publik** di Google Drive, diblokir di `/v1/media/{id}`, dan hanya dilayani lewat endpoint berhak akses khusus `GET /v1/playground/media/{id}`.
    - Pemilik post juga dapat mengubah privasi postingan kapan saja lewat `PATCH /v1/playground/posts/{id}`.
+   - **Privasi Email (`email_visibility`):** default `private` (hanya pemilik). Nilai `friends` menampilkan email author di feed/komentar hanya kepada teman mutual, `public` kepada semua pengunjung; diubah lewat `PUT /v1/playground/settings`.
 4. **Reaction & Komentar (Bisa Edit & Hapus)**
    - 5 tipe reaction (`like`, `love`, `haha`, `wow`, `fire`) — 1 user per post, dapat di-toggle atau diganti.
    - Komentar dapat ditambah (`POST`), **diedit inline** oleh penulisnya (`PATCH /v1/playground/comments/{id}` dengan penanda `(diedit)`), dan dihapus oleh penulis komentar atau pemilik post (`DELETE`).
@@ -1057,7 +1058,8 @@ systemctl restart idebox-api
 | `POST` | `/v1/auth/google` | Publik | Verifikasi `id_token` Google & terbitkan session token |
 | `GET` | `/v1/auth/google/me` | Google User | Info profil user yang sedang login |
 | `POST` | `/v1/auth/google/logout` | Google User | Hapus sesi login Google aktif |
-| `PATCH` | `/v1/playground/profile` | Google User | Ubah nama tampilan profil (email tetap mengikuti Google) |
+| `PATCH` | `/v1/playground/profile` | Google User | Ubah nama tampilan profil (email mengikuti Google, privasi diatur terpisah) |
+| `PUT` | `/v1/playground/settings` | Google User | Ubah privasi email (`email_visibility`: `public` / `friends` / `private`, default `private`) |
 | `POST` | `/v1/playground/profile/avatar` | Google User | Upload foto profil baru (maks 5 MB, Drive) |
 | `DELETE` | `/v1/playground/account` | Google User | Tutup akun Playground permanen & hapus media Drive terkait |
 | `GET` | `/v1/playground/posts` | Publik / Auth | Daftar feed terfilter privasi (`filter=all\|friends\|mine`, cursor pagination) |
