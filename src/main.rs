@@ -392,6 +392,10 @@ async fn main() {
             get(playground::list_posts).post(playground::create_post),
         )
         .route(
+            "/v1/playground/users/{id}",
+            get(playground::get_playground_user),
+        )
+        .route(
             "/v1/playground/posts/{id}/comments",
             get(playground::list_comments).post(playground::create_comment),
         )

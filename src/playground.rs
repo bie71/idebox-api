@@ -62,6 +62,19 @@ pub struct PublicAuthor {
 }
 
 #[derive(Serialize)]
+pub struct PublicUserProfile {
+    pub id: i32,
+    pub name: String,
+    pub avatar_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub created_at: String,
+    pub relation: String,
+    pub friends_count: i64,
+    pub posts_count: i64,
+}
+
+#[derive(Serialize)]
 pub struct ApiError {
     pub ok: bool,
     pub error: String,
@@ -2550,6 +2563,130 @@ pub async fn admin_delete_comment(
 }
 
 // --- Mutual Friendship Handlers ---
+
+pub async fn get_playground_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(user_id): Path<i32>,
+) -> Result<Json<PublicUserProfile>, (StatusCode, Json<ApiError>)> {
+    let viewer = verify_playground_user(&state, &headers).await;
+    let viewer_id = viewer.as_ref().map(|u| u.id);
+
+    let row = sqlx::query(
+        "SELECT id, name, avatar_url, email, email_visibility, created_at
+         FROM playground_users
+         WHERE id = $1 AND status = 'active'",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat pengguna."))?
+    .ok_or_else(|| err(StatusCode::NOT_FOUND, "Pengguna tidak ditemukan."))?;
+
+    let id: i32 = row.try_get("id").unwrap_or(user_id);
+    let name: String = row.try_get("name").unwrap_or_default();
+    let avatar_url: String = row.try_get("avatar_url").unwrap_or_default();
+    let raw_email: String = row.try_get("email").unwrap_or_default();
+    let email_visibility: String = row
+        .try_get("email_visibility")
+        .unwrap_or_else(|_| "private".to_string());
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+
+    let friend_ids = match viewer_id {
+        Some(vid) => load_accepted_friend_ids(&state.db, vid).await,
+        None => HashSet::new(),
+    };
+    let email = if can_view_email(id, &email_visibility, viewer_id, &friend_ids) {
+        Some(raw_email)
+    } else {
+        None
+    };
+
+    let relation = match viewer_id {
+        Some(vid) if vid == id => "self".to_string(),
+        Some(vid) => {
+            let (low, high) = if vid < id { (vid, id) } else { (id, vid) };
+            let rel_row = sqlx::query(
+                "SELECT status, requester_id, addressee_id
+                 FROM playground_friendships
+                 WHERE LEAST(requester_id, addressee_id) = $1
+                   AND GREATEST(requester_id, addressee_id) = $2
+                 LIMIT 1",
+            )
+            .bind(low)
+            .bind(high)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa relasi."))?;
+            match rel_row {
+                None => "none".to_string(),
+                Some(r) => {
+                    let status: String = r.try_get("status").unwrap_or_default();
+                    let requester_id: i32 = r.try_get("requester_id").unwrap_or(0);
+                    let addressee_id: i32 = r.try_get("addressee_id").unwrap_or(0);
+                    if status == "accepted" {
+                        "friend".to_string()
+                    } else if status == "pending" && requester_id == vid {
+                        "request_sent".to_string()
+                    } else if status == "pending" && addressee_id == vid {
+                        "request_received".to_string()
+                    } else {
+                        "none".to_string()
+                    }
+                }
+            }
+        }
+        None => "none".to_string(),
+    };
+
+    let friends_row = sqlx::query(
+        "SELECT COUNT(*) AS friends_count
+         FROM playground_friendships
+         WHERE status = 'accepted' AND (requester_id = $1 OR addressee_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghitung teman."))?;
+    let friends_count: i64 = friends_row.try_get("friends_count").unwrap_or(0);
+
+    let posts_row = sqlx::query(
+        "SELECT COUNT(*) AS posts_count
+         FROM playground_posts p
+         WHERE p.user_id = $1
+           AND (
+             p.visibility = 'public'
+             OR ($2::int IS NOT NULL AND p.user_id = $2)
+             OR (
+               $2::int IS NOT NULL
+               AND p.visibility = 'friends'
+               AND EXISTS (
+                 SELECT 1 FROM playground_friendships f
+                 WHERE f.status = 'accepted'
+                   AND LEAST(f.requester_id, f.addressee_id) = LEAST($2::int, p.user_id)
+                   AND GREATEST(f.requester_id, f.addressee_id) = GREATEST($2::int, p.user_id)
+               )
+             )
+           )",
+    )
+    .bind(id)
+    .bind(viewer_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghitung postingan."))?;
+    let posts_count: i64 = posts_row.try_get("posts_count").unwrap_or(0);
+
+    Ok(Json(PublicUserProfile {
+        id,
+        name,
+        avatar_url,
+        email,
+        created_at: created_at.to_rfc3339(),
+        relation,
+        friends_count,
+        posts_count,
+    }))
+}
 
 pub async fn list_friends(
     State(state): State<AppState>,
