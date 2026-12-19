@@ -18,8 +18,8 @@ Runs isolated inside a **Podman Quadlet** container behind **Caddy** auto-HTTPS 
 | **Admin Auth (PostgreSQL + Argon2id)** | Sistem login username & password untuk `/_manage-data` di `www.idebox.my.id` dengan hash Argon2id, session token 7 hari di PostgreSQL, dan proteksi brute-force (10 percobaan / 15 menit) untuk membaca & menghapus inbox pesan kontak. |
 | **Activity & Security Logs** | Mencatat riwayat aktivitas & keamanan (login sukses/gagal/rate-limit, pesan masuk, spam honeypot, penghapusan pesan, pembuatan & penghancuran burn secret) ke PostgreSQL (maks 500 log terbaru) untuk dipantau dari `/_manage-data`. |
 | **Burn-After-Reading Secret Share** | Berbagi data sensitif (`.env`, API key, password server/DB) lewat **link sekali baca**. Teks dienkripsi **AES-256-GCM di browser** (Zero-Knowledge, kunci hanya ada di `#fragment` URL), server hanya menyimpan ciphertext di PostgreSQL dan **langsung menghapusnya secara atomik** (`DELETE ... RETURNING`) begitu dibuka 1 kali atau saat TTL habis. |
-| **Google Drive Media Storage & CRUD** | Upload, list, cari, rename, hapus, dan proxy-stream file umum apa saja (gambar, favicon, icon, SVG, PDF, arsip — configurable via `MAX_UPLOAD_MB` hingga **1024 MB / 1 GB** dengan streaming Resumable Upload agar hemat RAM) yang disimpan ke Google Drive via OAuth2 Refresh Token dan disajikan lewat `https://api.idebox.my.id/v1/media/{id}` (bebas CORS/hotlink). |
-| **Idebox Playground API (Google Sign-In + Social Feed)** | Backend sosial media untuk [`https://playground.idebox.my.id`](https://playground.idebox.my.id): login akun Google (`id_token`), posting `text` / `styled_text` / `image` (tersimpan di Google Drive dengan validasi magic bytes), 5 reaction, komentar (create, edit `PATCH`, delete), proteksi anti-spam (rate limit + deteksi duplikat) & anti-injection, serta endpoint monitoring/moderasi untuk Admin Dashboard. |
+| **Media Storage & CRUD (Google Drive / MinIO)** | Upload, list, cari, rename, hapus, dan proxy-stream file umum apa saja (gambar, favicon, icon, SVG, PDF, arsip — configurable via `MAX_UPLOAD_MB` hingga **1024 MB / 1 GB** dengan streaming upload agar hemat RAM). Storage dapat memakai **Google Drive** (OAuth2 Refresh Token) atau **MinIO / S3-compatible** (opt-in via env, cocok untuk lokal maupun production), lalu disajikan lewat `https://api.idebox.my.id/v1/media/{id}` (bebas CORS/hotlink). |
+| **Idebox Playground API (Google Sign-In + Social Feed)** | Backend sosial media untuk [`https://playground.idebox.my.id`](https://playground.idebox.my.id): login akun Google (`id_token`), posting `text` / `styled_text` / `image` (tersimpan di Google Drive atau MinIO dengan validasi magic bytes), 5 reaction, komentar (create, edit `PATCH`, delete), proteksi anti-spam (rate limit + deteksi duplikat) & anti-injection, serta endpoint monitoring/moderasi untuk Admin Dashboard. |
 | **CMS Config & Docs Management** | Menyimpan konfigurasi konten situs & menu dropdown (`site_config` JSONB) serta dokumentasi Markdown (`/v1/docs`) di PostgreSQL agar dapat dikelola penuh dari `/_manage-data`. |
 
 ---
@@ -79,23 +79,24 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 - `GET /v1/logs?prefix=auth.&limit=100` — Mengambil log aktivitas & keamanan terbaru (membutuhkan autentikasi admin).
 - `DELETE /v1/logs` — Membersihkan seluruh riwayat log (membutuhkan autentikasi admin).
 
-### 10. Google Drive Media Storage & CRUD
-- `GET /v1/media/status` — Mengecek apakah integrasi Google Drive aktif & batas ukuran upload (admin).
-- `GET /v1/media?q=...&limit=50` — Menampilkan daftar file pada folder Google Drive (`GDRIVE_FOLDER_ID`) dengan pencarian nama (admin).
-- `POST /v1/media/upload` — Upload file umum (`multipart/form-data`: `file`, `name`, `public`, batas configurable lewat `MAX_UPLOAD_MB` sampai 1024 MB / 1 GB menggunakan streaming Resumable Upload) ke Google Drive dan mengembalikan `proxy_url`, `direct_url`, dan `web_view_link` (admin).
-- `GET /v1/media/{id}` — Proxy publik untuk menyajikan file dari Google Drive dengan `Content-Type` asli dan `Cache-Control: public, max-age=86400` (ideal untuk gambar, favicon, dan icon).
-- `PATCH /v1/media/{id}` — Mengubah nama (`name`) atau deskripsi (`description`) file di Google Drive (admin).
-- `DELETE /v1/media/{id}` — Menghapus permanen file dari Google Drive (admin).
+### 10. Media Storage & CRUD (Google Drive / MinIO)
+Backend storage dipilih otomatis: **MinIO** jika `MINIO_ENDPOINT` + `MINIO_ACCESS_KEY` + `MINIO_SECRET_KEY` terisi; jika tidak, **Google Drive** dipakai saat kredensial `GDRIVE_*` lengkap. Jika keduanya aktif, MinIO diprioritaskan.
+- `GET /v1/media/status` — Mengecek apakah storage aktif, backend yang dipakai (`storage`: `google_drive` | `minio`), folder Drive (jika ada), & batas ukuran upload (admin).
+- `GET /v1/media?q=...&limit=50&page_token=...` — Menampilkan daftar file dari backend aktif (folder `GDRIVE_FOLDER_ID` untuk Drive, tabel `media_objects` untuk MinIO) dengan pencarian nama & pagination (admin).
+- `POST /v1/media/upload` — Upload file umum (`multipart/form-data`: `file`, `name`, `public`, batas configurable lewat `MAX_UPLOAD_MB` sampai 1024 MB / 1 GB; streaming ke disk lalu streaming ke Drive/MinIO) dan mengembalikan `proxy_url`, `direct_url`, dan `web_view_link` (khusus Drive) (admin).
+- `GET /v1/media/{id}` — Proxy publik untuk menyajikan file dari backend aktif dengan `Content-Type` asli dan `Cache-Control: public, max-age=86400` (ideal untuk gambar, favicon, dan icon).
+- `PATCH /v1/media/{id}` — Mengubah nama (`name`) atau deskripsi (`description`) file di backend aktif (admin).
+- `DELETE /v1/media/{id}` — Menghapus permanen file dari backend aktif (admin).
 
 ### 11. Idebox Playground (Google Sign-In, Privasi Mutual, Gaya Teks & Admin Moderation)
 - `GET /v1/auth/google/config` — Status konfigurasi & `client_id` Google Sign-In.
 - `POST /v1/auth/google` — Verifikasi Google `id_token` (`email_verified`), upsert `playground_users`, & kembalikan session token `pg_*`.
 - `GET /v1/auth/google/me` & `POST /v1/auth/google/logout` — Profil & logout sesi user Playground.
-- `PATCH /v1/playground/profile`, `POST /v1/playground/profile/avatar`, `DELETE /v1/playground/account` — Pengaturan ubah nama tampilan, upload foto profil baru ke Google Drive, dan tutup akun permanen (beserta pembersihan media Drive).
+- `PATCH /v1/playground/profile`, `POST /v1/playground/profile/avatar`, `DELETE /v1/playground/account` — Pengaturan ubah nama tampilan, upload foto profil baru ke storage aktif (Google Drive / MinIO), dan tutup akun permanen (beserta pembersihan media terkait).
 - `GET /v1/playground/posts` — Feed berprivasi (`filter=all|friends|mine`, cursor pagination, breakdown reaction; post `public` terbaca publik, `friends` hanya teman mutual, `private` hanya pemilik).
-- `POST /v1/playground/media/upload` — Upload foto Playground (maks 5 MB, cek magic bytes JPG/PNG/WebP/GIF, kuota 20/hari) ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID`) dengan opsi `visibility` (`private` tanpa izin publik Drive).
+- `POST /v1/playground/media/upload` — Upload foto Playground (maks 5 MB, cek magic bytes JPG/PNG/WebP/GIF, kuota 20/hari) ke storage aktif (Google Drive `GDRIVE_PLAYGROUND_FOLDER_ID` atau bucket MinIO) dengan opsi `visibility` (`private` tidak dibuat publik di Drive / hanya dilayani lewat endpoint terautentikasi).
 - `GET /v1/playground/media/{id}` — Akses hak khusus untuk media `private` (verifikasi sesi pemilik `pg_*` atau Admin).
-- `POST /v1/playground/posts`, `PATCH /v1/playground/posts/{id}`, `DELETE /v1/playground/posts/{id}` — Buat post (`text`, `styled_text` dengan `text_style` & `text_align`, `image`) berprivasi, ubah privasi post + sinkronisasi izin media Drive, atau hapus post beserta file Google Drive-nya.
+- `POST /v1/playground/posts`, `PATCH /v1/playground/posts/{id}`, `DELETE /v1/playground/posts/{id}` — Buat post (`text`, `styled_text` dengan `text_style` & `text_align`, `image`) berprivasi, ubah privasi post + sinkronisasi izin media Drive (no-op untuk MinIO karena selalu lewat proxy API), atau hapus post beserta file medianya.
 - `GET /v1/playground/friends`, `GET /v1/playground/friends/discover`, `POST /v1/playground/friends/request`, `POST /v1/playground/friends/{user_id}/accept`, `DELETE /v1/playground/friends/{user_id}` — Sistem pertemanan mutual ala Facebook (cari user, kirim/terima/tolak permintaan teman, unfriend).
 - `POST /v1/playground/posts/{id}/react` — Toggle / ganti reaction (`like`, `love`, `haha`, `wow`, `fire`) dengan pengecekan visibilitas post.
 - `GET /v1/playground/posts/{id}/comments`, `POST /v1/playground/posts/{id}/comments`, `PATCH /v1/playground/comments/{id}`, `DELETE /v1/playground/comments/{id}` — Baca, tambah, edit komentar pemilik, dan hapus komentar (memeriksa hak lihat post `public`/`friends`/`private`).
@@ -123,7 +124,7 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 |---|---|
 | **Runtime & Web** | Rust, `axum` 0.8, `tokio`, `tower-http` (CORS, body limit, tracing) |
 | **TLS & HTTP** | `reqwest` (rustls), `tokio-rustls`, `webpki-roots`, `x509-parser` |
-| **Storage** | **PostgreSQL** via `sqlx` 0.8 (`PgPool`, `tls-rustls-ring`, auto-migrations) |
+| **Storage** | **PostgreSQL** via `sqlx` 0.8 (`PgPool`, `tls-rustls-ring`, auto-migrations); media via **Google Drive** (default) atau **MinIO / S3-compatible** (opt-in) |
 | **Container** | Multi-stage Dockerfile (`rust:1-slim-bookworm` → `debian:bookworm-slim`, non-root `uid 1001`) |
 | **Deployment** | GitHub Actions → GHCR (`ghcr.io/bie71/idebox-api:latest`) → Podman Quadlet (`systemd`) |
 
@@ -135,27 +136,106 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 |---|---|---|---|
 | `DATABASE_URL` | **Ya** | - | Connection string PostgreSQL, misal `postgres://idebox:secret@127.0.0.1:5432/idebox` |
 | `PORT` | Tidak | `3100` | Port HTTP server |
-| `PUBLIC_BASE_URL` | Tidak | `https://api.idebox.my.id` | Base URL publik untuk membentuk `hook_url` & `short_url` |
+| `PUBLIC_BASE_URL` | Tidak | `https://api.idebox.my.id` | Base URL publik untuk membentuk `hook_url`, `short_url`, dan `proxy_url` media (`/v1/media/{id}`) |
 | `TELEGRAM_BOT_TOKEN` | Tidak | - | Token bot dari `@BotFather` untuk notifikasi form kontak |
 | `TELEGRAM_CHAT_ID` | Tidak | - | Chat ID / User ID tujuan notifikasi Telegram |
 | `ADMIN_USERNAME` | Tidak | - | Username akun admin awal yang otomatis di-seed ke tabel `admin_users` saat startup |
 | `ADMIN_PASSWORD` | Tidak | - | Password akun admin awal (otomatis di-hash Argon2id ke PostgreSQL saat startup) |
 | `ADMIN_TOKEN` | Tidak | - | Bearer token statis opsional (fallback) untuk akses `GET /v1/contact/messages` |
-| `GDRIVE_CLIENT_ID` | Tidak | - | Google Cloud OAuth 2.0 Client ID untuk fitur Media Drive CRUD |
+| `GDRIVE_CLIENT_ID` | Tidak | - | Google Cloud OAuth 2.0 Client ID untuk media storage Google Drive (fallback jika MinIO tidak aktif) |
 | `GDRIVE_CLIENT_SECRET` | Tidak | - | Google Cloud OAuth 2.0 Client Secret |
 | `GDRIVE_REFRESH_TOKEN` | Tidak | - | OAuth 2.0 Refresh Token akun Google Drive tujuan |
 | `GDRIVE_FOLDER_ID` | Tidak | - | ID folder Google Drive tujuan penyimpanan file upload media admin (opsional) |
 | `GDRIVE_PLAYGROUND_FOLDER_ID` | Tidak | - | ID folder Google Drive khusus upload foto Idebox Playground (fallback ke `GDRIVE_FOLDER_ID`) |
 | `GOOGLE_OAUTH_CLIENT_ID` | Tidak | `GDRIVE_CLIENT_ID` | Google Cloud OAuth 2.0 Web Client ID untuk verifikasi Google Sign-In Playground |
 | `LOCAL_AUTH_ENABLED` | Tidak | `false` | Aktifkan registrasi/login email+password lokal tanpa Google (`/v1/auth/local/*`). **Hanya untuk development**, jangan aktifkan di production |
-| `MINIO_ENDPOINT` | Tidak | - | Endpoint S3 MinIO lokal (misal `http://minio-local:9000`). Jika diisi bersama key/secret, upload media admin & Playground disimpan ke MinIO, bukan Google Drive. **Hanya untuk development** |
-| `MINIO_ACCESS_KEY` | Tidak | - | Access key MinIO lokal |
-| `MINIO_SECRET_KEY` | Tidak | - | Secret key MinIO lokal |
-| `MINIO_BUCKET` | Tidak | `idebox-media` | Nama bucket MinIO lokal (dibuat otomatis saat startup jika belum ada) |
-| `MINIO_REGION` | Tidak | `us-east-1` | Region signing S3 untuk MinIO lokal |
+| `MINIO_ENDPOINT` | Tidak | - | Endpoint S3 MinIO (misal lokal `http://minio-local:9000`, production `http://minio:9000` pada network Podman yang sama atau `https://...` dengan sertifikat valid). Diisi bersama access key & secret key untuk memakai MinIO di development maupun production; MinIO diprioritaskan di atas Google Drive |
+| `MINIO_ACCESS_KEY` | Tidak | - | Access key MinIO (misal root user / kredensial S3) |
+| `MINIO_SECRET_KEY` | Tidak | - | Secret key MinIO |
+| `MINIO_BUCKET` | Tidak | `idebox-media` | Nama bucket MinIO (dibuat otomatis saat startup jika belum ada) |
+| `MINIO_REGION` | Tidak | `us-east-1` | Region signing SigV4 untuk MinIO / S3-compatible |
 | `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB) |
 
 ---
+
+## 🗄️ Media Storage: Google Drive vs MinIO
+
+`idebox-api` mendukung dua backend media untuk **Media Admin** (`/v1/media/*`) dan **Idebox Playground** (foto post, avatar, media private):
+
+| Backend | Aktif Jika | Kelebihan | Catatan |
+|---|---|---|---|
+| **Google Drive** (default lama) | `GDRIVE_CLIENT_ID` + `GDRIVE_CLIENT_SECRET` + `GDRIVE_REFRESH_TOKEN` terisi dan MinIO tidak lengkap | Tanpa server storage tambahan, kuota mengikuti akun Google | Upload admin memakai Resumable Upload streaming; folder opsional `GDRIVE_FOLDER_ID` / `GDRIVE_PLAYGROUND_FOLDER_ID` |
+| **MinIO / S3-compatible** | `MINIO_ENDPOINT` + `MINIO_ACCESS_KEY` + `MINIO_SECRET_KEY` terisi | Self-hosted, cocok untuk production tanpa ketergantungan kuota Google, bisa di jaringan internal Podman | Upload admin di-stream ke MinIO (hemat RAM); bucket dibuat otomatis saat startup; file selalu disajikan lewat proxy API |
+
+**Aturan prioritas:** jika ketiga env wajib MinIO terisi, MinIO dipakai dan Google Drive diabaikan untuk upload, daftar file, dan streaming media baru. Jika env MinIO hanya terisi sebagian, startup mencatat warning dan MinIO dinonaktifkan. Cek backend aktif lewat `GET /v1/media/status` (field `storage`: `minio` / `google_drive` / `null`).
+
+> **Penting saat pindah backend:** backend berlaku global. File lama yang tersimpan di Google Drive tidak otomatis muncul di daftar MinIO dan URL `/v1/media/{id}` lama tidak dilayani saat MinIO aktif (begitu juga sebaliknya). Upload ulang file yang masih dipakai dan perbarui URL di konten sebelum/selangsanya pindah backend. Metadata MinIO tersimpan di tabel PostgreSQL `media_objects`, sedangkan objek file ada di bucket MinIO—backup keduanya bersamaan.
+
+### MinIO di Lokal (Podman)
+
+```bash
+podman network create idebox-local 2>/dev/null || true
+podman run -d --name minio-local --network idebox-local \
+  -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 \
+  -e MINIO_ROOT_USER=admin -e MINIO_ROOT_PASSWORD=password123 \
+  -v idebox-minio-data:/data \
+  docker.io/minio/minio server /data --console-address ":9001"
+
+# Jalankan idebox-api di network yang sama
+MINIO_ENDPOINT=http://minio-local:9000 \
+MINIO_ACCESS_KEY=admin \
+MINIO_SECRET_KEY=password123 \
+MINIO_BUCKET=idebox-media \
+MINIO_REGION=us-east-1 \
+cargo run
+```
+
+### Pindah ke MinIO di Production (Podman Quadlet + Caddy)
+
+MinIO tidak perlu dibuka ke publik. Browser cukup mengakses `https://api.idebox.my.id/v1/media/{id}`; `idebox-api` yang melakukan request bertanda tangan SigV4 ke MinIO.
+
+1. **Siapkan container MinIO dengan volume persisten** di network Podman yang sama dengan `idebox-api` (misal `idebox-net`), buka port hanya ke localhost bila perlu console/administrasi:
+
+```ini
+# /etc/containers/systemd/idebox-minio.container
+[Unit]
+Description=Idebox MinIO media storage
+After=network-online.target
+
+[Container]
+ContainerName=idebox-minio
+Image=docker.io/minio/minio:latest
+Network=idebox-net
+Volume=idebox-minio-data:/data
+Environment=MINIO_ROOT_USER=admin
+Environment=MINIO_ROOT_PASSWORD=ganti-dengan-secret-kuat
+Exec=server /data --console-address ":9001"
+
+[Install]
+WantedBy=multi-user.target
+```
+
+2. **Tambahkan env MinIO ke Quadlet `idebox-api`** (`/etc/containers/systemd/idebox-api.container`). Pastikan `Network=idebox-net` sama dengan MinIO, lalu reload systemd dan restart:
+
+```ini
+Environment=MINIO_ENDPOINT=http://idebox-minio:9000
+Environment=MINIO_ACCESS_KEY=admin
+Environment=MINIO_SECRET_KEY=ganti-dengan-secret-kuat
+Environment=MINIO_BUCKET=idebox-media
+Environment=MINIO_REGION=us-east-1
+# Opsional: hapus/comment GDRIVE_* jika sepenuhnya pindah ke MinIO.
+# Jika GDRIVE_* masih ada, MinIO tetap diprioritaskan.
+```
+
+```bash
+systemctl daemon-reload
+systemctl restart idebox-minio.service
+systemctl restart idebox-api.service
+```
+
+3. **Verifikasi:** cek log startup `MinIO media storage enabled`, lalu panggil `GET /v1/media/status` dengan token admin dan pastikan respons berisi `"configured": true, "storage": "minio"`. Bucket `idebox-media` dibuat otomatis saat startup jika belum ada. Untuk endpoint HTTPS, gunakan hostname dengan sertifikat yang valid (reqwest memakai root CA bawaan); untuk jaringan internal Podman, `http://idebox-minio:9000` cukup.
+
+4. **Reverse proxy & backup:** tidak perlu route Caddy untuk MinIO. Backup volume `idebox-minio-data` dan tabel `media_objects` di PostgreSQL secara berkala.
 
 ## 💻 Local Development
 
@@ -186,4 +266,4 @@ podman run --rm -p 127.0.0.1:3100:3100 \
 Configured in [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml):
 1. On push to `main`, GitHub Actions builds the multi-stage container image and pushes to `ghcr.io/bie71/idebox-api:latest`.
 2. Connects to VPS via SSH (`VPS_HOST`, `VPS_PORT`, `VPS_USER`, `VPS_SSH_KEY` repository secrets), logs in to GHCR using `GITHUB_TOKEN`, runs `podman pull`, and restarts `idebox-api.service`.
-3. Pastikan file Quadlet `/etc/containers/systemd/idebox-api.container` di VPS sudah menyertakan `Environment=DATABASE_URL=...` (dan opsional `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ADMIN_TOKEN`).
+3. Pastikan file Quadlet `/etc/containers/systemd/idebox-api.container` di VPS sudah menyertakan `Environment=DATABASE_URL=...` (dan opsional `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ADMIN_TOKEN`, env `GDRIVE_*` atau `MINIO_*`). Jangan menambahkan `LOCAL_AUTH_ENABLED=true` di production.

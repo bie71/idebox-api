@@ -24,6 +24,7 @@ pub use drive::{CachedAccessToken, DriveConfig};
 #[derive(Serialize)]
 pub struct MediaStatusResponse {
     pub configured: bool,
+    pub storage: Option<&'static str>,
     pub folder_id: Option<String>,
     pub max_upload_mb: usize,
 }
@@ -45,6 +46,7 @@ pub struct MediaItem {
 #[derive(Serialize)]
 pub struct ListMediaResponse {
     pub configured: bool,
+    pub storage: Option<&'static str>,
     pub max_upload_mb: usize,
     #[serde(flatten)]
     pub meta: crate::pagination::PageMeta,
@@ -87,6 +89,16 @@ struct DriveListDto {
     files: Vec<DriveFileDto>,
     #[serde(rename = "nextPageToken", default)]
     next_page_token: Option<String>,
+}
+
+fn storage_backend(state: &AppState) -> Option<&'static str> {
+    if state.minio_config.is_some() {
+        Some("minio")
+    } else if state.drive_config.is_some() {
+        Some("google_drive")
+    } else {
+        None
+    }
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -186,6 +198,7 @@ pub async fn media_status(
 
     Ok(Json(MediaStatusResponse {
         configured,
+        storage: storage_backend(&state),
         folder_id,
         max_upload_mb,
     }))
@@ -237,7 +250,7 @@ pub async fn list_media(
         .await
         .map_err(|e| {
             tracing::error!("list local media failed: {e}");
-            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat daftar file lokal.")
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat daftar file MinIO.")
         })?;
         let has_more = rows.len() as i64 > limit;
         let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
@@ -257,6 +270,7 @@ pub async fn list_media(
         );
         return Ok(Json(ListMediaResponse {
             configured: true,
+            storage: Some("minio"),
             max_upload_mb: minio.max_upload_bytes / (1024 * 1024),
             meta,
             items,
@@ -267,6 +281,7 @@ pub async fn list_media(
     let Some(cfg) = state.drive_config.as_ref() else {
         return Ok(Json(ListMediaResponse {
             configured: false,
+            storage: None,
             max_upload_mb: 25,
             meta: crate::pagination::PageMeta::new(0, limit, false, None),
             items: vec![],
@@ -347,6 +362,7 @@ pub async fn list_media(
 
     Ok(Json(ListMediaResponse {
         configured: true,
+        storage: Some("google_drive"),
         max_upload_mb: cfg.max_upload_bytes / (1024 * 1024),
         meta,
         items,
@@ -471,24 +487,14 @@ pub async fn upload_media(
     let mime = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
 
     if let Some(minio) = minio_cfg {
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&path).await;
-                tracing::error!("local upload read failed: {e}");
-                return Err(api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Gagal membaca file sementara upload.",
-                ));
-            }
-        };
-        let _ = tokio::fs::remove_file(&path).await;
         let object_id = format!("m{}", random_id(20));
         if let Err((code, msg)) =
-            minio::put_object(minio, &object_id, &mime, bytes).await
+            minio::put_file(minio, &object_id, &mime, &path, total_bytes).await
         {
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(api_err(code, &msg));
         }
+        let _ = tokio::fs::remove_file(&path).await;
         if let Err(e) = sqlx::query(
             "INSERT INTO media_objects (id, name, object_key, mime_type, size_bytes, is_public)
              VALUES ($1, $2, $3, $4, $5, $6)",
@@ -502,11 +508,11 @@ pub async fn upload_media(
         .execute(&state.db)
         .await
         {
-            tracing::error!("local media insert failed: {e}");
+            tracing::error!("minio media insert failed: {e}");
             let _ = minio::delete_object(minio, &object_id).await;
             return Err(api_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Gagal mencatat metadata file lokal.",
+                "Gagal mencatat metadata file MinIO.",
             ));
         }
         let proxy_url = format!(
@@ -534,7 +540,7 @@ pub async fn upload_media(
             &admin_user,
             &ip,
             &format!(
-                "Upload '{}' ({}, {} bytes) ke MinIO lokal",
+                "Upload '{}' ({}, {} bytes) ke MinIO",
                 item.name, item.mime_type, item.size
             ),
         )
@@ -756,8 +762,8 @@ pub async fn update_media(
             .await
         }
         .map_err(|e| {
-            tracing::error!("update local media failed: {e}");
-            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui file lokal.")
+            tracing::error!("minio media update failed: {e}");
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui file MinIO.")
         })?;
         let Some(row) = row else {
             return Err(api_err(StatusCode::NOT_FOUND, "File tidak ditemukan."));
@@ -769,7 +775,7 @@ pub async fn update_media(
             "media.updated",
             &admin_user,
             &ip,
-            &format!("Rename/update file lokal {} -> '{}'", item.id, item.name),
+            &format!("Rename/update file MinIO {} -> '{}'", item.id, item.name),
         )
         .await;
         return Ok(Json(item));
@@ -866,7 +872,7 @@ pub async fn delete_media(
             .execute(&state.db)
             .await;
         if let Err(e) = minio::delete_object(minio, &file_id).await {
-            tracing::warn!("local media delete failed for {file_id}: {e}");
+            tracing::warn!("minio media delete failed for {file_id}: {e}");
         }
         let ip = client_ip(&headers);
         crate::logs::record_log(
@@ -874,7 +880,7 @@ pub async fn delete_media(
             "media.deleted",
             &admin_user,
             &ip,
-            &format!("Menghapus file lokal ID: {file_id}"),
+            &format!("Menghapus file MinIO ID: {file_id}"),
         )
         .await;
         return Ok(StatusCode::NO_CONTENT);
@@ -944,7 +950,7 @@ pub async fn serve_media(
 
 
 
-/// Storage-backed media serving: local MinIO when configured, otherwise Google Drive.
+/// Storage-backed media serving: MinIO when configured, otherwise Google Drive.
 pub(crate) async fn stream_file_response(
     state: &AppState,
     file_id: &str,
@@ -959,7 +965,7 @@ pub(crate) async fn stream_file_response(
     drive::stream_drive_file_response(state, file_id, cache_control).await
 }
 
-/// Storage-backed object upload: local MinIO when configured, otherwise Google Drive.
+/// Storage-backed object upload: MinIO when configured, otherwise Google Drive.
 pub(crate) async fn upload_object(
     state: &AppState,
     filename: &str,
@@ -986,7 +992,7 @@ pub(crate) async fn sync_public_access(state: &AppState, file_id: &str, make_pub
     drive::sync_drive_anyone_permission(state, file_id, make_public).await;
 }
 
-/// Best-effort storage delete across local MinIO or Google Drive.
+/// Best-effort storage delete across MinIO or Google Drive.
 pub(crate) async fn delete_object_best_effort(state: &AppState, file_id: &str) {
     if let Some(minio) = state.minio_config.as_ref() {
         if let Err(e) = minio::delete_object(minio, file_id).await {

@@ -7,7 +7,9 @@ use chrono::Utc;
 use hmac::{Hmac, Mac};
 use reqwest::Method;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -25,6 +27,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+async fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -77,7 +93,8 @@ async fn send_signed(
     cfg: &MinioConfig,
     method: Method,
     key: Option<&str>,
-    body: Option<Vec<u8>>,
+    body: Option<reqwest::Body>,
+    content_length: Option<u64>,
     payload_hash: &str,
     content_type: Option<&str>,
 ) -> Result<reqwest::Response, String> {
@@ -128,6 +145,9 @@ async fn send_signed(
     if let Some(ct) = content_type {
         req = req.header(header::CONTENT_TYPE, ct);
     }
+    if let Some(len) = content_length {
+        req = req.header(header::CONTENT_LENGTH, len);
+    }
     if let Some(body) = body {
         req = req.body(body);
     }
@@ -140,6 +160,7 @@ pub async fn ensure_bucket(cfg: &MinioConfig) -> Result<(), String> {
     let resp = send_signed(
         cfg,
         Method::PUT,
+        None,
         None,
         None,
         &sha256_hex(b""),
@@ -164,16 +185,49 @@ pub async fn put_object(
     bytes: Vec<u8>,
 ) -> Result<(), (StatusCode, String)> {
     let payload_hash = sha256_hex(&bytes);
+    let len = bytes.len() as u64;
     let resp = send_signed(
         cfg,
         Method::PUT,
         Some(key),
-        Some(bytes),
+        Some(bytes.into()),
+        Some(len),
         &payload_hash,
         Some(mime),
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    check_put_response(resp).await
+}
+
+pub async fn put_file(
+    cfg: &MinioConfig,
+    key: &str,
+    mime: &str,
+    path: &Path,
+    size: u64,
+) -> Result<(), (StatusCode, String)> {
+    let payload_hash = sha256_file(path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Gagal membaca file sementara upload: {e}")))?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Gagal membuka file sementara upload: {e}")))?;
+    let resp = send_signed(
+        cfg,
+        Method::PUT,
+        Some(key),
+        Some(reqwest::Body::from(file)),
+        Some(size),
+        &payload_hash,
+        Some(mime),
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    check_put_response(resp).await
+}
+
+async fn check_put_response(resp: reqwest::Response) -> Result<(), (StatusCode, String)> {
     if resp.status().is_success() {
         return Ok(());
     }
@@ -195,6 +249,7 @@ pub async fn stream_object_response(
         cfg,
         Method::GET,
         Some(key),
+        None,
         None,
         &sha256_hex(b""),
         None,
@@ -242,6 +297,7 @@ pub async fn delete_object(cfg: &MinioConfig, key: &str) -> Result<(), String> {
         cfg,
         Method::DELETE,
         Some(key),
+        None,
         None,
         &sha256_hex(b""),
         None,

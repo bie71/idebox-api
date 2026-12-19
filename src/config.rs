@@ -63,10 +63,16 @@ impl AppConfig {
             _ => None,
         };
 
+        let minio_endpoint = non_empty_env("MINIO_ENDPOINT");
+        let minio_access_key = non_empty_env("MINIO_ACCESS_KEY");
+        let minio_secret_key = non_empty_env("MINIO_SECRET_KEY");
+        let minio_partial = minio_endpoint.is_some()
+            || minio_access_key.is_some()
+            || minio_secret_key.is_some();
         let minio_config = match (
-            non_empty_env("MINIO_ENDPOINT"),
-            non_empty_env("MINIO_ACCESS_KEY"),
-            non_empty_env("MINIO_SECRET_KEY"),
+            minio_endpoint,
+            minio_access_key,
+            minio_secret_key,
         ) {
             (Some(endpoint), Some(access_key), Some(secret_key)) => {
                 let bucket =
@@ -74,10 +80,16 @@ impl AppConfig {
                 let region =
                     non_empty_env("MINIO_REGION").unwrap_or_else(|| "us-east-1".to_string());
                 tracing::info!(
-                    "Local MinIO media storage enabled (bucket: {}, max upload: {} MB)",
+                    "MinIO media storage enabled (endpoint: {}, bucket: {}, max upload: {} MB)",
+                    endpoint,
                     bucket,
                     max_upload_mb
                 );
+                if drive_config.is_some() {
+                    tracing::warn!(
+                        "MinIO dan Google Drive sama-sama dikonfigurasi: MinIO dipakai untuk upload, daftar, dan streaming media."
+                    );
+                }
                 Some(MinioConfig {
                     endpoint,
                     access_key,
@@ -87,7 +99,14 @@ impl AppConfig {
                     max_upload_bytes,
                 })
             }
-            _ => None,
+            _ => {
+                if minio_partial {
+                    tracing::warn!(
+                        "Konfigurasi MinIO tidak lengkap: isi MINIO_ENDPOINT, MINIO_ACCESS_KEY, dan MINIO_SECRET_KEY. MinIO dinonaktifkan."
+                    );
+                }
+                None
+            }
         };
 
         let local_auth_enabled = non_empty_env("LOCAL_AUTH_ENABLED")

@@ -428,7 +428,7 @@ fn default_seed_docs() -> Vec<SeedDoc> {
 | Layanan | Domain | Hosting / Runtime | Fungsi Utama |
 |---|---|---|---|
 | **Web Portfolio & Tools** | `https://www.idebox.my.id` | GitHub Pages (Static SPA) | Portofolio, 90 Developer Tools, Tech News, Docs, & Admin Dashboard |
-| **Idebox Playground** | `https://playground.idebox.my.id` | VPS — Bun + Vue 3 (`idebox-playground`) | Social feed (teks, styled text, foto Google Drive), Google Sign-In, reaction & komentar |
+| **Idebox Playground** | `https://playground.idebox.my.id` | VPS — Bun + Vue 3 (`idebox-playground`) | Social feed (teks, styled text, foto Google Drive / MinIO), Google Sign-In, reaction & komentar |
 | **Backend API** | `https://api.idebox.my.id` | VPS — Rust (`idebox-api` Quadlet) | REST API CMS, Docs, Playground, Live SSL/DNS/HTTP, Webhook Bin, Shortener, Secret Share, Auth |
 | **Analytics** | `https://analytics.idebox.my.id` | VPS — Umami (Podman Quadlet) | Web analytics ramah privasi tanpa cookie tracking |
 | **Status & Monitoring** | `https://status.idebox.my.id` | VPS — Uptime Kuma v2 (Podman) | Pemantauan uptime & latency layanan secara real-time |
@@ -946,29 +946,40 @@ ss -tlnp | grep -E '3001|3002|3100|3101|3102|80|443'
         },
         SeedDoc {
             slug: "google-drive-media",
-            title: "Google Drive Media Storage & CRUD",
+            title: "Media Storage & CRUD (Google Drive / MinIO)",
             category: "Fitur",
-            badge: "DRIVE",
-            summary: "Upload dan kelola file umum (gambar, favicon, icon, SVG, PDF, arsip) langsung ke Google Drive melalui idebox-api dan Dashboard Admin.",
+            badge: "MEDIA",
+            summary: "Upload dan kelola file umum (gambar, favicon, icon, SVG, PDF, arsip) ke Google Drive atau MinIO melalui idebox-api dan Dashboard Admin.",
             sort_order: 45,
-            content_md: r#"Fitur **Media Drive** memungkinkan admin mengunggah, melihat daftar, mengganti nama (*rename*), menyalin URL, dan menghapus file apa saja (batas ukuran configurable via env `MAX_UPLOAD_MB`, default **25 MB**, maksimal **1024 MB / 1 GB**) langsung ke **Google Drive** melalui backend `idebox-api` dengan **streaming Resumable Upload & streaming proxy download** agar hemat RAM VPS.
+            content_md: r#"Fitur **Media Storage** memungkinkan admin mengunggah, melihat daftar, mengganti nama (*rename*), menyalin URL, dan menghapus file apa saja (batas ukuran configurable via env `MAX_UPLOAD_MB`, default **25 MB**, maksimal **1024 MB / 1 GB**) melalui backend `idebox-api`. Media dapat disimpan di **Google Drive** (default) atau **MinIO / S3-compatible** (opsional, untuk development maupun production) dan selalu disajikan lewat proxy streaming agar hemat RAM VPS.
 
 File aset lokal bawaan (`public/img/*`) tetap dipertahankan apa adanya. Fitur ini dipakai sebagai cara modern saat ingin mengganti gambar Hero, thumbnail Proyek, cover Blog, **Favicon**, icon, maupun menyimpan file umum lainnya tanpa perlu commit ulang ke Git.
+
+### Pemilihan Backend Storage
+
+| Backend | Aktif Jika | Catatan |
+|---|---|---|
+| **Google Drive** | `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN` terisi dan MinIO tidak lengkap | Folder opsional `GDRIVE_FOLDER_ID` & `GDRIVE_PLAYGROUND_FOLDER_ID` |
+| **MinIO / S3-compatible** | `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` terisi | Bucket dibuat otomatis saat startup; kredensial MinIO tidak pernah dikirim ke browser |
+
+- Jika **keduanya** dikonfigurasi, **MinIO diprioritaskan** untuk upload, daftar file, dan streaming media. Jika env MinIO hanya terisi sebagian, startup mencatat warning dan MinIO dinonaktifkan.
+- `GET /v1/media/status` mengembalikan field `storage` (`google_drive`, `minio`, atau `null`) selain `configured`, `folder_id`, dan `max_upload_mb`.
+- Backend berlaku global. Saat pindah backend, file lama di backend sebelumnya tidak otomatis muncul di daftar dan URL `/v1/media/{id}` lama tidak dilayani. Upload ulang file yang masih dipakai dan perbarui URL di konten. Metadata MinIO ada di tabel PostgreSQL `media_objects`, sedangkan file fisik ada di bucket MinIO—backup keduanya bersamaan.
 
 ### Endpoint REST API (`api.idebox.my.id`)
 
 | Method | Endpoint | Akses | Fungsi |
 |---|---|---|---|
-| `GET` | `/v1/media/status` | Admin | Cek status koneksi Google Drive & batas ukuran upload |
-| `GET` | `/v1/media?q=...` | Admin | Daftar file pada folder Google Drive (`GDRIVE_FOLDER_ID`) + pencarian |
-| `POST` | `/v1/media/upload` | Admin | Upload file umum (`multipart/form-data`: `file`, `name`, `public`) |
+| `GET` | `/v1/media/status` | Admin | Cek status storage aktif, backend (`storage`), & batas ukuran upload |
+| `GET` | `/v1/media?q=...&limit=50&page_token=...` | Admin | Daftar file dari backend aktif (folder Drive atau `media_objects`) + pencarian & pagination |
+| `POST` | `/v1/media/upload` | Admin | Upload file umum (`multipart/form-data`: `file`, `name`, `public`; streaming ke disk lalu streaming ke Drive/MinIO) |
 | `GET` | `/v1/media/{id}` | Publik | Proxy stream file dengan `Content-Type` asli & `Cache-Control: 1 hari` (bebas CORS/hotlink) |
-| `PATCH` | `/v1/media/{id}` | Admin | Rename atau ubah deskripsi file di Google Drive |
-| `DELETE` | `/v1/media/{id}` | Admin | Hapus permanen file dari Google Drive |
+| `PATCH` | `/v1/media/{id}` | Admin | Rename atau ubah deskripsi file di backend aktif |
+| `DELETE` | `/v1/media/{id}` | Admin | Hapus permanen file dari backend aktif |
 
-### Panduan Konfigurasi di Google Cloud Console
+### Panduan Konfigurasi Google Drive
 
-Karena akun Google Drive pribadi (`@gmail.com`) tidak mendukung kuota storage via Service Account, `idebox-api` menggunakan **OAuth2 Refresh Token** yang aman di sisi server.
+Karena akun Google Drive pribadi (`@gmail.com`) tidak mendukung kuota storage via Service Account, backend Google Drive memakai **OAuth2 Refresh Token** yang aman di sisi server.
 
 1. **Buat Project & Aktifkan Google Drive API**
    - Buka [Google Cloud Console](https://console.cloud.google.com/), buat project baru (misal `idebox-media`).
@@ -1002,6 +1013,60 @@ GDRIVE_FOLDER_ID=1AbCdEfGhIjKlMnOpQrStUvWxYz
 MAX_UPLOAD_MB=1024
 ```
 
+### Panduan Konfigurasi MinIO (Lokal & Production)
+
+MinIO adalah opsi self-hosted yang cocok untuk lokal (Podman) maupun production tanpa bergantung kuota Google Drive. `idebox-api` berbicara ke MinIO lewat API S3 bertanda tangan SigV4; **MinIO tidak perlu diekspos ke publik**, cukup dapat dijangkau oleh container `idebox-api`.
+
+**Lokal (Podman):**
+
+```bash
+podman network create idebox-local 2>/dev/null || true
+podman run -d --name minio-local --network idebox-local \
+  -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001 \
+  -e MINIO_ROOT_USER=admin -e MINIO_ROOT_PASSWORD=password123 \
+  -v idebox-minio-data:/data \
+  docker.io/minio/minio server /data --console-address ":9001"
+```
+
+Jalankan `idebox-api` di network yang sama (`--network idebox-local`) dengan env:
+
+```bash
+MINIO_ENDPOINT=http://minio-local:9000
+MINIO_ACCESS_KEY=admin
+MINIO_SECRET_KEY=password123
+MINIO_BUCKET=idebox-media
+MINIO_REGION=us-east-1
+```
+
+**Production (Podman Quadlet):**
+
+1. Jalankan service MinIO dengan volume persisten (misal `/etc/containers/systemd/idebox-minio.container`) pada network yang sama dengan `idebox-api`:
+
+```ini
+[Container]
+ContainerName=idebox-minio
+Image=docker.io/minio/minio:latest
+Network=idebox-net
+Volume=idebox-minio-data:/data
+Environment=MINIO_ROOT_USER=admin
+Environment=MINIO_ROOT_PASSWORD=ganti-dengan-secret-kuat
+Exec=server /data --console-address ":9001"
+```
+
+2. Tambahkan env berikut ke Quadlet `/etc/containers/systemd/idebox-api.container` (pastikan `Network=idebox-net` sama):
+
+```ini
+Environment=MINIO_ENDPOINT=http://idebox-minio:9000
+Environment=MINIO_ACCESS_KEY=admin
+Environment=MINIO_SECRET_KEY=ganti-dengan-secret-kuat
+Environment=MINIO_BUCKET=idebox-media
+Environment=MINIO_REGION=us-east-1
+```
+
+3. Reload systemd, restart `idebox-minio.service` lalu `idebox-api.service`. Bucket `idebox-media` dibuat otomatis saat startup jika belum ada. Cek log `MinIO media storage enabled` dan pastikan `GET /v1/media/status` mengembalikan `configured: true` dengan `storage: "minio"`.
+4. Jika memakai endpoint HTTPS, gunakan hostname dengan sertifikat valid (root CA bawaan); untuk jaringan internal Podman, `http://idebox-minio:9000` cukup. Tidak perlu menambahkan route Caddy untuk MinIO.
+5. Backup volume `idebox-minio-data` dan tabel PostgreSQL `media_objects` secara berkala.
+
 > **Catatan Reverse Proxy:** Jika domain `api.idebox.my.id` melewati **Cloudflare Proxy (Orange Cloud)** paket Free, Cloudflare membatasi ukuran 1 HTTP request body maksimal **100 MB**. Untuk upload di atas 100 MB hingga **1 GB**, pastikan subdomain API menggunakan mode **DNS Only (Grey Cloud)** atau langsung ke Caddy VPS.
 
 ```bash
@@ -1011,7 +1076,7 @@ systemctl restart idebox-api
 ```
 
 ### Cara Pakai di Dashboard (`/_manage-data`)
-- Buka tab **Media Drive** untuk mengunggah file umum, mencari, *rename*, menyalin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau menghapus file.
+- Buka tab **Media** untuk mengunggah file umum, mencari, *rename*, menyalin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau menghapus file. Label backend (Google Drive / MinIO) mengikuti `storage` dari `/v1/media/status`.
 - Gunakan tombol **Upload** langsung di sebelah field **Gambar Hero**, **Gambar Proyek**, **Gambar Blog**, atau **Favicon URL** (di tab **Kontak, Menu & Footer**), lalu klik **Simpan Perubahan**."#,
         },
         SeedDoc {
@@ -1019,7 +1084,7 @@ systemctl restart idebox-api
             title: "Idebox Playground (Social Feed, Google Sign-In & Moderasi)",
             category: "Fitur",
             badge: "SOCIAL",
-            summary: "Ruang sosial media di https://playground.idebox.my.id yang berjalan dengan Bun, login akun Google, foto ke Google Drive, reaction, komentar editable, proteksi anti-spam/anti-injection, dan monitoring di Admin Dashboard.",
+            summary: "Ruang sosial media di https://playground.idebox.my.id yang berjalan dengan Bun, login akun Google, foto ke Google Drive atau MinIO, reaction, komentar editable, proteksi anti-spam/anti-injection, dan monitoring di Admin Dashboard.",
             sort_order: 48,
             content_md: r#"**Idebox Playground** ([`https://playground.idebox.my.id`](https://playground.idebox.my.id)) adalah aplikasi web terpisah berbasis **Bun + Vue 3 + Vite + Tailwind CSS** yang mewarisi sistem desain *dark/light mode* serta konfigurasi navigasi grup dropdown dari portofolio (`GET /v1/site/config`).
 
@@ -1032,11 +1097,11 @@ systemctl restart idebox-api
 2. **Tiga Mode Postingan + Gaya Teks**
    - **Teks:** Status teks biasa hingga 2.000 karakter.
    - **Styled Text (ala Facebook):** Kartu status berwarna (maks 220 karakter) dengan 6 preset tema (`ocean`, `sunset`, `emerald`, `violet`, `midnight`, `coral`), 5 gaya font (`classic`, `serif`, `mono`, `script`, `neon`), serta perataan teks (`center` / `left`).
-   - **Foto / Gambar:** Upload gambar (JPG, PNG, WebP, atau GIF, maks 5 MB) melalui `POST /v1/playground/media/upload` yang langsung tersimpan ke Google Drive (`GDRIVE_PLAYGROUND_FOLDER_ID` atau fallback `GDRIVE_FOLDER_ID`). Saat post dihapus, file di Google Drive ikut dihapus.
+   - **Foto / Gambar:** Upload gambar (JPG, PNG, WebP, atau GIF, maks 5 MB) melalui `POST /v1/playground/media/upload` yang langsung tersimpan ke storage aktif: **Google Drive** (`GDRIVE_PLAYGROUND_FOLDER_ID` atau fallback `GDRIVE_FOLDER_ID`) atau **MinIO** (bucket `MINIO_BUCKET`). Saat post dihapus, file media ikut dihapus.
 3. **Privasi Postingan (`public` / `friends` / `private`) & Pertemanan Mutual**
    - **Publik:** Terbaca oleh siapa saja termasuk pengunjung *read-only*.
    - **Teman Mutual:** Hanya penulis dan pengguna yang saling terhubung sebagai teman mutual (request + accept) yang dapat melihat, memberi reaction, atau berkomentar.
-   - **Hanya Saya (`private`):** Hanya terlihat oleh pemilik postingan (dan moderasi Admin Dashboard). Gambar berstatus `private` **tidak dibuat publik** di Google Drive, diblokir di `/v1/media/{id}`, dan hanya dilayani lewat endpoint berhak akses khusus `GET /v1/playground/media/{id}`.
+   - **Hanya Saya (`private`):** Hanya terlihat oleh pemilik postingan (dan moderasi Admin Dashboard). Gambar berstatus `private` tidak dibuat publik di Google Drive, diblokir di `/v1/media/{id}`, dan hanya dilayani lewat endpoint berhak akses khusus `GET /v1/playground/media/{id}` (berlaku sama untuk MinIO).
    - Pemilik post juga dapat mengubah privasi postingan kapan saja lewat `PATCH /v1/playground/posts/{id}`.
    - **Privasi Email (`email_visibility`):** default `private` (hanya pemilik). Nilai `friends` menampilkan email author di feed/komentar hanya kepada teman mutual, `public` kepada semua pengunjung; diubah lewat `PUT /v1/playground/settings`.
 4. **Reaction & Komentar (Bisa Edit & Hapus)**
@@ -1060,14 +1125,14 @@ systemctl restart idebox-api
 | `POST` | `/v1/auth/google/logout` | Google User | Hapus sesi login Google aktif |
 | `PATCH` | `/v1/playground/profile` | Google User | Ubah nama tampilan profil (email mengikuti Google, privasi diatur terpisah) |
 | `PUT` | `/v1/playground/settings` | Google User | Ubah privasi email (`email_visibility`: `public` / `friends` / `private`, default `private`) |
-| `POST` | `/v1/playground/profile/avatar` | Google User | Upload foto profil baru (maks 5 MB, Drive) |
-| `DELETE` | `/v1/playground/account` | Google User | Tutup akun Playground permanen & hapus media Drive terkait |
+| `POST` | `/v1/playground/profile/avatar` | Google User | Upload foto profil baru (maks 5 MB, Google Drive / MinIO) |
+| `DELETE` | `/v1/playground/account` | Google User | Tutup akun Playground permanen & hapus media terkait |
 | `GET` | `/v1/playground/posts` | Publik / Auth | Daftar feed terfilter privasi (`filter=all\|friends\|mine`, cursor pagination) |
-| `POST` | `/v1/playground/media/upload` | Google User | Upload gambar (maks 5 MB, magic bytes check, opsi `visibility`) ke Google Drive |
+| `POST` | `/v1/playground/media/upload` | Google User | Upload gambar (maks 5 MB, magic bytes check, opsi `visibility`) ke Google Drive / MinIO |
 | `GET` | `/v1/playground/media/{id}` | Pemilik / Admin | Stream media `private` berhak akses khusus |
 | `POST` | `/v1/playground/posts` | Google User | Buat post baru (`text`, `styled_text` + font/align, `image`) dengan privasi |
 | `PATCH` | `/v1/playground/posts/{id}` | Pemilik Post | Ubah privasi post (`public` / `friends` / `private`) & sinkron izin media |
-| `DELETE` | `/v1/playground/posts/{id}` | Pemilik Post | Hapus post & file Google Drive terkait |
+| `DELETE` | `/v1/playground/posts/{id}` | Pemilik Post | Hapus post & file media terkait |
 | `GET` | `/v1/playground/friends` | Google User | Daftar teman mutual, permintaan masuk & keluar |
 | `GET` | `/v1/playground/friends/discover` | Google User | Cari pengguna Playground untuk diajak berteman |
 | `POST` | `/v1/playground/friends/request` | Google User | Kirim permintaan teman mutual |
