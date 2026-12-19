@@ -9,24 +9,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::{
     collections::HashMap,
-    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::Mutex, task::JoinSet};
+use tokio::{process::Command, task::JoinSet};
 
-use crate::AppState;
-
-const SNAPSHOT_DEFAULT_PATH: &str = "/etc/idebox-metrics/vps-snapshot.json";
-const VPS_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-const VPS_RATE_LIMIT_MAX: usize = 30;
-
-pub type VpsRateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
-
-#[derive(Serialize)]
-pub struct VpsError {
-    pub ok: bool,
-    pub error: String,
-}
+use crate::{
+    error::action_error_response,
+    helpers::client_ip,
+    rate_limit,
+    AppState,
+};
 
 #[derive(Serialize)]
 pub struct MemoryStats {
@@ -126,35 +118,6 @@ pub struct VpsStatusResponse {
     pub containers: Vec<HostContainerInfo>,
 }
 
-fn err_response(status: StatusCode, msg: &str) -> Response {
-    (
-        status,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(VpsError {
-            ok: false,
-            error: msg.to_string(),
-        }),
-    )
-        .into_response()
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 fn extract_origin_from_referer(referer: &str) -> Option<String> {
     let parsed = url::Url::parse(referer.trim()).ok()?;
     let scheme = parsed.scheme();
@@ -171,24 +134,6 @@ fn is_allowed_admin_origin(origin: &str, allowed: &[String]) -> bool {
     allowed
         .iter()
         .any(|a| a.trim().trim_end_matches('/').to_ascii_lowercase() == normalized)
-}
-
-async fn check_rate_limit(limiter: &VpsRateLimiter, key: &str) -> bool {
-    let mut map = limiter.lock().await;
-    let now = Instant::now();
-    if map.len() > 1000 {
-        map.retain(|_, ts| {
-            ts.retain(|t| now.duration_since(*t) < VPS_RATE_LIMIT_WINDOW);
-            !ts.is_empty()
-        });
-    }
-    let entry = map.entry(key.to_string()).or_default();
-    entry.retain(|t| now.duration_since(*t) < VPS_RATE_LIMIT_WINDOW);
-    if entry.len() >= VPS_RATE_LIMIT_MAX {
-        return false;
-    }
-    entry.push(now);
-    true
 }
 
 fn parse_proc_meminfo() -> MemoryStats {
@@ -472,18 +417,13 @@ async fn run_service_probes(db_ok: bool, api_uptime_secs: u64) -> Vec<ServicePro
     results
 }
 
-fn read_host_snapshot() -> Option<HostSnapshot> {
-    let path = std::env::var("VPS_SNAPSHOT_PATH")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| SNAPSHOT_DEFAULT_PATH.to_string());
+fn read_host_snapshot(path: &str) -> Option<HostSnapshot> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<HostSnapshot>(&raw).ok()
 }
 
 pub async fn get_vps_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
 
     // 1. Strict Origin / Referer enforcement so untrusted web origins are rejected server-side
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
@@ -496,7 +436,7 @@ pub async fn get_vps_status(State(state): State<AppState>, headers: HeaderMap) -
                 &format!("Ditolak Origin tidak sah: {origin}"),
             )
             .await;
-            return err_response(StatusCode::FORBIDDEN, "Origin tidak diizinkan mengakses status VPS.");
+            return action_error_response(StatusCode::FORBIDDEN, "Origin tidak diizinkan mengakses status VPS.");
         }
     } else if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
         if let Some(ref_origin) = extract_origin_from_referer(referer) {
@@ -509,7 +449,7 @@ pub async fn get_vps_status(State(state): State<AppState>, headers: HeaderMap) -
                     &format!("Ditolak Referer tidak sah: {ref_origin}"),
                 )
                 .await;
-                return err_response(
+                return action_error_response(
                     StatusCode::FORBIDDEN,
                     "Referer origin tidak diizinkan mengakses status VPS.",
                 );
@@ -527,12 +467,12 @@ pub async fn get_vps_status(State(state): State<AppState>, headers: HeaderMap) -
             "Percobaan akses /v1/admin/vps/status tanpa token admin valid",
         )
         .await;
-        return err_response(StatusCode::UNAUTHORIZED, "Unauthorized");
+        return action_error_response(StatusCode::UNAUTHORIZED, "Unauthorized");
     };
 
     // 3. Rate limit per admin + IP
-    if !check_rate_limit(&state.vps_rate_limiter, &format!("{admin_user}:{ip}")).await {
-        return err_response(
+    if !rate_limit::allow(&state.vps_rate_limiter, &format!("{admin_user}:{ip}"), Duration::from_secs(60), 30).await {
+        return action_error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "Terlalu sering memuat status VPS. Tunggu sebentar.",
         );
@@ -548,7 +488,7 @@ pub async fn get_vps_status(State(state): State<AppState>, headers: HeaderMap) -
         read_database_stats(&state)
     );
     let probes = run_service_probes(database.status == "ok", api_uptime_seconds).await;
-    let snapshot = read_host_snapshot();
+    let snapshot = read_host_snapshot(&state.vps_snapshot_path);
 
     let (snapshot_available, snapshot_generated_at, systemd_services, containers) = match snapshot {
         Some(snap) => (

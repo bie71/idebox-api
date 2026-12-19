@@ -8,18 +8,18 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
 use url::Url;
 
-use crate::{ssrf::resolve_public_ips, AppState};
+use crate::{
+    error::{bad_gateway, bad_request, ApiError},
+    helpers::client_ip,
+    rate_limit,
+    ssrf::resolve_public_ips,
+    AppState,
+};
 
-pub type ProxyRateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
-
-const RATE_LIMIT_MAX_REQUESTS: usize = 30;
-const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 6;
 const MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024; // 10 MB
@@ -72,67 +72,7 @@ pub struct ProxyResponse {
     pub redirects: usize,
 }
 
-#[derive(Serialize)]
-pub struct ProxyError {
-    pub error: String,
-}
-
-pub(crate) fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-pub(crate) async fn check_rate_limit(limiter: &ProxyRateLimiter, ip: &str) -> Result<(), (StatusCode, Json<ProxyError>)> {
-    let mut map = limiter.lock().await;
-    let now = Instant::now();
-
-    // Prune stale entries occasionally to bound memory
-    if map.len() > 1000 {
-        map.retain(|_, times| {
-            times.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-            !times.is_empty()
-        });
-    }
-
-    let entry = map.entry(ip.to_string()).or_default();
-    entry.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-
-    if entry.len() >= RATE_LIMIT_MAX_REQUESTS {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ProxyError {
-                error: format!(
-                    "Rate limit exceeded: max {RATE_LIMIT_MAX_REQUESTS} proxy requests per {}s.",
-                    RATE_LIMIT_WINDOW.as_secs()
-                ),
-            }),
-        ));
-    }
-
-    entry.push(now);
-    Ok(())
-}
-
-fn parse_method(raw: &str) -> Result<reqwest::Method, (StatusCode, Json<ProxyError>)> {
+fn parse_method(raw: &str) -> Result<reqwest::Method, (StatusCode, Json<ApiError>)> {
     match raw.trim().to_uppercase().as_str() {
         "GET" => Ok(reqwest::Method::GET),
         "POST" => Ok(reqwest::Method::POST),
@@ -141,16 +81,8 @@ fn parse_method(raw: &str) -> Result<reqwest::Method, (StatusCode, Json<ProxyErr
         "DELETE" => Ok(reqwest::Method::DELETE),
         "HEAD" => Ok(reqwest::Method::HEAD),
         "OPTIONS" => Ok(reqwest::Method::OPTIONS),
-        other => Err(bad_req(format!("Unsupported HTTP method: {other}"))),
+        other => Err(bad_request(format!("Unsupported HTTP method: {other}"))),
     }
-}
-
-fn bad_req(msg: String) -> (StatusCode, Json<ProxyError>) {
-    (StatusCode::BAD_REQUEST, Json(ProxyError { error: msg }))
-}
-
-fn bad_gateway(msg: String) -> (StatusCode, Json<ProxyError>) {
-    (StatusCode::BAD_GATEWAY, Json(ProxyError { error: msg }))
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -226,20 +158,20 @@ pub async fn proxy_http(
     State(state): State<AppState>,
     req_headers: HeaderMap,
     Json(payload): Json<ProxyRequest>,
-) -> Result<Json<ProxyResponse>, (StatusCode, Json<ProxyError>)> {
-    let client_ip = extract_client_ip(&req_headers);
-    check_rate_limit(&state.proxy_rate_limiter, &client_ip).await?;
+) -> Result<Json<ProxyResponse>, (StatusCode, Json<ApiError>)> {
+    let client_ip = client_ip(&req_headers);
+    rate_limit::check_outbound(&state.proxy_rate_limiter, &client_ip).await?;
 
     let mut current_method = parse_method(&payload.method)?;
     let raw_url = payload.url.trim();
     if raw_url.is_empty() {
-        return Err(bad_req("URL is required".to_string()));
+        return Err(bad_request("URL is required".to_string()));
     }
 
     let mut current_url =
-        Url::parse(raw_url).map_err(|e| bad_req(format!("Invalid URL: {e}")))?;
+        Url::parse(raw_url).map_err(|e| bad_request(format!("Invalid URL: {e}")))?;
     if !matches!(current_url.scheme(), "http" | "https") {
-        return Err(bad_req("Only http and https URLs are allowed".to_string()));
+        return Err(bad_request("Only http and https URLs are allowed".to_string()));
     }
 
     // Build sanitized custom headers
@@ -258,9 +190,9 @@ pub async fn proxy_http(
             has_user_agent = true;
         }
         let name = HeaderName::from_bytes(key_trimmed.as_bytes())
-            .map_err(|e| bad_req(format!("Invalid header name '{key_trimmed}': {e}")))?;
+            .map_err(|e| bad_request(format!("Invalid header name '{key_trimmed}': {e}")))?;
         let val = HeaderValue::from_str(v.trim())
-            .map_err(|e| bad_req(format!("Invalid header value for '{key_trimmed}': {e}")))?;
+            .map_err(|e| bad_request(format!("Invalid header value for '{key_trimmed}': {e}")))?;
         custom_headers.push((name, val));
     }
 
@@ -269,7 +201,7 @@ pub async fn proxy_http(
         if b64.trim().is_empty() {
             None
         } else {
-            let bytes = decode_base64(b64).map_err(bad_req)?;
+            let bytes = decode_base64(b64).map_err(bad_request)?;
             if bytes.is_empty() {
                 None
             } else {
@@ -278,7 +210,7 @@ pub async fn proxy_http(
         }
     } else if let Some(ref b) = payload.body {
         if b.len() > MAX_REQUEST_BODY_BYTES {
-            return Err(bad_req(format!(
+            return Err(bad_request(format!(
                 "Request body too large (max {} MB)",
                 MAX_REQUEST_BODY_BYTES / (1024 * 1024)
             )));
@@ -303,12 +235,12 @@ pub async fn proxy_http(
     loop {
         let host = current_url
             .host_str()
-            .ok_or_else(|| bad_req("URL missing host".to_string()))?
+            .ok_or_else(|| bad_request("URL missing host".to_string()))?
             .to_string();
         let port = current_url.port_or_known_default().unwrap_or(443);
 
         // SSRF check + DNS pin to prevent DNS rebinding
-        let ips = resolve_public_ips(&host, port).await.map_err(bad_req)?;
+        let ips = resolve_public_ips(&host, port).await.map_err(bad_request)?;
         let pinned_addr = SocketAddr::new(ips[0], port);
 
         let mut client_builder = reqwest::Client::builder()

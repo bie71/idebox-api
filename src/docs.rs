@@ -7,7 +7,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
-use crate::AppState;
+use crate::{
+    error::{api_err, ApiError},
+    helpers::client_ip,
+    AppState,
+};
 
 #[derive(Serialize)]
 pub struct DocSection {
@@ -66,37 +70,6 @@ fn default_badge() -> String {
 
 fn default_published() -> bool {
     true
-}
-
-#[derive(Serialize)]
-pub struct DocError {
-    pub error: String,
-}
-
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<DocError>) {
-    (
-        status,
-        Json(DocError {
-            error: msg.to_string(),
-        }),
-    )
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -194,9 +167,9 @@ pub async fn create_doc(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<DocSectionPayload>,
-) -> Result<(StatusCode, Json<DocSection>), (StatusCode, Json<DocError>)> {
+) -> Result<(StatusCode, Json<DocSection>), (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
     let slug = sanitize_slug(&payload.slug);
@@ -207,7 +180,7 @@ pub async fn create_doc(
     let content_md = payload.content_md.trim().to_string();
 
     if slug.is_empty() || title.is_empty() || content_md.is_empty() {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Slug, judul, dan konten Markdown wajib diisi.",
         ));
@@ -233,14 +206,14 @@ pub async fn create_doc(
     .await
     .map_err(|e| {
         if e.to_string().contains("duplicate key") {
-            err(StatusCode::CONFLICT, "Slug sudah digunakan section lain.")
+            api_err(StatusCode::CONFLICT, "Slug sudah digunakan section lain.")
         } else {
             tracing::error!("failed to create doc section: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuat section dokumentasi.")
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuat section dokumentasi.")
         }
     })?;
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "docs.created",
@@ -258,9 +231,9 @@ pub async fn update_doc(
     Path(id): Path<i32>,
     headers: HeaderMap,
     Json(payload): Json<DocSectionPayload>,
-) -> Result<Json<DocSection>, (StatusCode, Json<DocError>)> {
+) -> Result<Json<DocSection>, (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
     let slug = sanitize_slug(&payload.slug);
@@ -271,7 +244,7 @@ pub async fn update_doc(
     let content_md = payload.content_md.trim().to_string();
 
     if slug.is_empty() || title.is_empty() || content_md.is_empty() {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Slug, judul, dan konten Markdown wajib diisi.",
         ));
@@ -300,18 +273,18 @@ pub async fn update_doc(
     .await
     .map_err(|e| {
         if e.to_string().contains("duplicate key") {
-            err(StatusCode::CONFLICT, "Slug sudah digunakan section lain.")
+            api_err(StatusCode::CONFLICT, "Slug sudah digunakan section lain.")
         } else {
             tracing::error!("failed to update doc section: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui section dokumentasi.")
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui section dokumentasi.")
         }
     })?;
 
     let Some(row) = row else {
-        return Err(err(StatusCode::NOT_FOUND, "Section dokumentasi tidak ditemukan."));
+        return Err(api_err(StatusCode::NOT_FOUND, "Section dokumentasi tidak ditemukan."));
     };
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "docs.updated",
@@ -328,22 +301,22 @@ pub async fn delete_doc(
     State(state): State<AppState>,
     Path(id): Path<i32>,
     headers: HeaderMap,
-) -> Result<StatusCode, (StatusCode, Json<DocError>)> {
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
     let res = sqlx::query("DELETE FROM docs_sections WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus section."))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus section."))?;
 
     if res.rows_affected() == 0 {
-        return Err(err(StatusCode::NOT_FOUND, "Section dokumentasi tidak ditemukan."));
+        return Err(api_err(StatusCode::NOT_FOUND, "Section dokumentasi tidak ditemukan."));
     }
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "docs.deleted",
@@ -359,21 +332,21 @@ pub async fn delete_doc(
 pub async fn reset_default_docs(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ListDocsResponse>, (StatusCode, Json<DocError>)> {
+) -> Result<Json<ListDocsResponse>, (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
     sqlx::query("DELETE FROM docs_sections")
         .execute(&state.db)
         .await
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mereset tabel docs."))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mereset tabel docs."))?;
 
     insert_default_sections(&state.db, &admin_user)
         .await
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mengisi ulang default docs."))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mengisi ulang default docs."))?;
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "docs.reset",
@@ -389,7 +362,7 @@ pub async fn reset_default_docs(
     )
     .fetch_all(&state.db)
     .await
-    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat ulang docs."))?;
+    .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat ulang docs."))?;
 
     let items: Vec<DocSection> = rows.into_iter().map(map_row).collect();
     let count = items.len();

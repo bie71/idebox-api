@@ -4,22 +4,19 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tokio::sync::Mutex;
+use std::time::Duration;
 
-use crate::AppState;
+use crate::{
+    error::{action_err, ActionError},
+    helpers::{client_ip, random_id},
+    rate_limit::{self},
+    AppState,
+};
 
 const RATE_LIMIT_MAX_REQUESTS: usize = 5;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
-
-pub type RateLimiter = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
 
 #[derive(Deserialize)]
 pub struct ContactRequest {
@@ -39,12 +36,6 @@ pub struct ContactResponse {
     pub id: String,
     pub message: String,
     pub created_at: String,
-}
-
-#[derive(Serialize)]
-pub struct ContactError {
-    pub ok: bool,
-    pub error: String,
 }
 
 #[derive(Serialize)]
@@ -73,58 +64,11 @@ pub struct ListContactMessagesResponse {
     pub messages: Vec<ContactMessageItem>,
 }
 
-fn gen_id(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect::<String>()
-        .to_lowercase()
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 fn escape_html(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-async fn check_rate_limit(limiter: &RateLimiter, ip: &str) -> bool {
-    let mut map = limiter.lock().await;
-    let now = Instant::now();
-
-    // Opportunistic cleanup of stale IPs
-    if map.len() > 2000 {
-        map.retain(|_, timestamps| {
-            timestamps.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-            !timestamps.is_empty()
-        });
-    }
-
-    let entry = map.entry(ip.to_string()).or_default();
-    entry.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
-    if entry.len() >= RATE_LIMIT_MAX_REQUESTS {
-        return false;
-    }
-    entry.push(now);
-    true
 }
 
 fn is_valid_email(email: &str) -> bool {
@@ -145,10 +89,10 @@ pub async fn submit_contact(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<ContactRequest>,
-) -> Result<(StatusCode, Json<ContactResponse>), (StatusCode, Json<ContactError>)> {
+) -> Result<(StatusCode, Json<ContactResponse>), (StatusCode, Json<ActionError>)> {
     let now = Utc::now();
 
-    let remote_ip = extract_client_ip(&headers);
+    let remote_ip = client_ip(&headers);
 
     // 1. Anti-spam Honeypot: silently succeed without storing or alerting
     if !payload.website.trim().is_empty() {
@@ -165,7 +109,7 @@ pub async fn submit_contact(
             StatusCode::OK,
             Json(ContactResponse {
                 ok: true,
-                id: gen_id(10),
+                id: random_id(10),
                 message: "Pesan berhasil terkirim! Terima kasih telah menghubungi saya."
                     .to_string(),
                 created_at: now.to_rfc3339(),
@@ -174,7 +118,7 @@ pub async fn submit_contact(
     }
 
     // 2. Anti-spam IP Rate Limit (max 5 requests / 15 min)
-    if !check_rate_limit(&state.contact_rate_limiter, &remote_ip).await {
+    if !rate_limit::allow(&state.contact_rate_limiter, &remote_ip, RATE_LIMIT_WINDOW, RATE_LIMIT_MAX_REQUESTS).await {
         crate::logs::record_log(
             &state.db,
             "contact.rate_limited",
@@ -183,7 +127,7 @@ pub async fn submit_contact(
             "Contact form terkena rate limit (5 req / 15 menit)",
         )
         .await;
-        return Err(err(
+        return Err(action_err(
             StatusCode::TOO_MANY_REQUESTS,
             "Terlalu banyak permintaan. Silakan coba lagi dalam 15 menit.",
         ));
@@ -196,13 +140,13 @@ pub async fn submit_contact(
     let pesan = payload.pesan.trim();
 
     if nama.chars().count() < 2 || nama.chars().count() > 120 {
-        return Err(err(
+        return Err(action_err(
             StatusCode::BAD_REQUEST,
             "Nama lengkap harus antara 2 hingga 120 karakter.",
         ));
     }
     if email.len() > 254 || !is_valid_email(email) {
-        return Err(err(
+        return Err(action_err(
             StatusCode::BAD_REQUEST,
             "Format alamat email tidak valid.",
         ));
@@ -210,14 +154,14 @@ pub async fn submit_contact(
     if !telepon.is_empty() {
         let digits_count = telepon.chars().filter(|c| c.is_ascii_digit()).count();
         if digits_count < 9 || telepon.len() > 30 {
-            return Err(err(
+            return Err(action_err(
                 StatusCode::BAD_REQUEST,
                 "Nomor telepon minimal 9 digit angka (maksimal 30 karakter).",
             ));
         }
     }
     if pesan.chars().count() < 5 || pesan.chars().count() > 5000 {
-        return Err(err(
+        return Err(action_err(
             StatusCode::BAD_REQUEST,
             "Pesan harus antara 5 hingga 5000 karakter.",
         ));
@@ -231,7 +175,7 @@ pub async fn submit_contact(
         .take(300)
         .collect::<String>();
 
-    let id = gen_id(12);
+    let id = random_id(12);
 
     // 4. Persist to PostgreSQL
     sqlx::query(
@@ -250,7 +194,7 @@ pub async fn submit_contact(
     .await
     .map_err(|e| {
         tracing::error!("failed to save contact message: {e}");
-        err(
+        action_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Gagal menyimpan pesan. Silakan coba lagi nanti.",
         )
@@ -411,7 +355,7 @@ pub async fn delete_contact_message(
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
         return StatusCode::UNAUTHORIZED;
     };
-    let remote_ip = extract_client_ip(&headers);
+    let remote_ip = client_ip(&headers);
 
     match sqlx::query("DELETE FROM contact_messages WHERE id = $1")
         .bind(&id)
@@ -434,12 +378,3 @@ pub async fn delete_contact_message(
     }
 }
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ContactError>) {
-    (
-        status,
-        Json(ContactError {
-            ok: false,
-            error: msg.to_string(),
-        }),
-    )
-}

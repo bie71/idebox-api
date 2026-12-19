@@ -4,11 +4,14 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 
-use crate::AppState;
+use crate::{
+    error::{api_err, ApiError},
+    helpers::random_alphanumeric,
+    AppState,
+};
 
 const MAX_CIPHERTEXT_LEN: usize = 96 * 1024;
 const MIN_TTL_SECONDS: i64 = 60;
@@ -47,34 +50,21 @@ pub struct BurnSecretResponse {
     pub burned: bool,
 }
 
-#[derive(Serialize)]
-pub struct SecretError {
-    pub error: String,
-}
-
-fn gen_secret_id() -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(14)
-        .map(char::from)
-        .collect()
-}
-
 pub async fn create_secret(
     State(state): State<AppState>,
     Json(payload): Json<CreateSecretRequest>,
-) -> Result<(StatusCode, Json<CreateSecretResponse>), (StatusCode, Json<SecretError>)> {
+) -> Result<(StatusCode, Json<CreateSecretResponse>), (StatusCode, Json<ApiError>)> {
     let ciphertext = payload.ciphertext.trim();
     let iv = payload.iv.trim();
 
     if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT_LEN {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Ciphertext tidak boleh kosong dan maksimal 96 KB.",
         ));
     }
     if iv.len() < 8 || iv.len() > 128 {
-        return Err(err(StatusCode::BAD_REQUEST, "Format IV tidak valid."));
+        return Err(api_err(StatusCode::BAD_REQUEST, "Format IV tidak valid."));
     }
 
     let ttl_seconds = payload
@@ -84,7 +74,7 @@ pub async fn create_secret(
 
     let now = Utc::now();
     let expires_at = now + ChronoDuration::seconds(ttl_seconds);
-    let id = gen_secret_id();
+    let id = random_alphanumeric(14);
 
     sqlx::query(
         "INSERT INTO burn_secrets (id, ciphertext, iv, expires_at, created_at)
@@ -99,7 +89,7 @@ pub async fn create_secret(
     .await
     .map_err(|e| {
         tracing::error!("failed to save burn secret: {e}");
-        err(
+        api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Gagal menyimpan secret ke database.",
         )
@@ -129,7 +119,7 @@ pub async fn create_secret(
 pub async fn secret_meta(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<SecretMetaResponse>, (StatusCode, Json<SecretError>)> {
+) -> Result<Json<SecretMetaResponse>, (StatusCode, Json<ApiError>)> {
     let row = sqlx::query(
         "SELECT id, expires_at, created_at
          FROM burn_secrets
@@ -138,10 +128,10 @@ pub async fn secret_meta(
     .bind(&id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa secret."))?;
+    .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memeriksa secret."))?;
 
     let Some(row) = row else {
-        return Err(err(
+        return Err(api_err(
             StatusCode::NOT_FOUND,
             "Secret tidak ditemukan, sudah dibaca, atau telah kadaluarsa.",
         ));
@@ -149,10 +139,10 @@ pub async fn secret_meta(
 
     let expires_at: DateTime<Utc> = row
         .try_get("expires_at")
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Data secret rusak."))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Data secret rusak."))?;
     let created_at: DateTime<Utc> = row
         .try_get("created_at")
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Data secret rusak."))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Data secret rusak."))?;
 
     Ok(Json(SecretMetaResponse {
         id: row.try_get("id").unwrap_or(id),
@@ -166,7 +156,7 @@ pub async fn secret_meta(
 pub async fn burn_secret(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<BurnSecretResponse>, (StatusCode, Json<SecretError>)> {
+) -> Result<Json<BurnSecretResponse>, (StatusCode, Json<ApiError>)> {
     let row = sqlx::query(
         "DELETE FROM burn_secrets
          WHERE id = $1 AND expires_at > NOW()
@@ -175,10 +165,10 @@ pub async fn burn_secret(
     .bind(&id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuka secret."))?;
+    .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuka secret."))?;
 
     let Some(row) = row else {
-        return Err(err(
+        return Err(api_err(
             StatusCode::NOT_FOUND,
             "Secret tidak ditemukan, sudah dibaca, atau telah kadaluarsa.",
         ));
@@ -186,7 +176,7 @@ pub async fn burn_secret(
 
     let created_at: DateTime<Utc> = row
         .try_get("created_at")
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Data secret rusak."))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Data secret rusak."))?;
 
     let burned_id: String = row.try_get("id").unwrap_or(id);
     crate::logs::record_log(
@@ -222,11 +212,3 @@ pub async fn cleanup_expired_secrets(pool: &sqlx::PgPool) {
     }
 }
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<SecretError>) {
-    (
-        status,
-        Json(SecretError {
-            error: msg.to_string(),
-        }),
-    )
-}

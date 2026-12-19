@@ -8,7 +8,11 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::Row;
 
-use crate::AppState;
+use crate::{
+    error::{api_err, ApiError},
+    helpers::client_ip,
+    AppState,
+};
 
 const CONFIG_KEY: &str = "portfolio_main";
 
@@ -25,28 +29,6 @@ pub struct SaveSiteConfigResponse {
     pub ok: bool,
     pub updated_by: String,
     pub updated_at: String,
-}
-
-#[derive(Serialize)]
-pub struct SiteConfigError {
-    pub error: String,
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 pub async fn get_site_config(
@@ -89,13 +71,13 @@ pub async fn save_site_config(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
-) -> Result<Json<SaveSiteConfigResponse>, (StatusCode, Json<SiteConfigError>)> {
+) -> Result<Json<SaveSiteConfigResponse>, (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
     if !payload.is_object() {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Payload konfigurasi harus berupa JSON object.",
         ));
@@ -118,13 +100,13 @@ pub async fn save_site_config(
     .await
     .map_err(|e| {
         tracing::error!("failed to save site_config: {e}");
-        err(
+        api_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Gagal menyimpan konfigurasi situs ke PostgreSQL.",
         )
     })?;
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "site.config.updated",
@@ -158,7 +140,7 @@ pub async fn reset_site_config(
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "site.config.reset",
@@ -171,11 +153,3 @@ pub async fn reset_site_config(
     StatusCode::NO_CONTENT
 }
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<SiteConfigError>) {
-    (
-        status,
-        Json(SiteConfigError {
-            error: msg.to_string(),
-        }),
-    )
-}

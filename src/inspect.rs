@@ -9,7 +9,10 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 use x509_parser::prelude::*;
 
-use crate::ssrf::{resolve_public_ips, validate_hostname};
+use crate::{
+    error::{bad_gateway, bad_request, ApiError},
+    ssrf::{resolve_public_ips, validate_hostname},
+};
 
 #[derive(Deserialize)]
 pub struct HostQuery {
@@ -64,17 +67,12 @@ pub struct HttpInspectResponse {
     pub total_latency_ms: u128,
 }
 
-#[derive(Serialize)]
-pub struct ApiError {
-    pub error: String,
-}
-
 pub async fn inspect_dns(
     Query(q): Query<HostQuery>,
 ) -> Result<Json<DnsInspectResponse>, (StatusCode, Json<ApiError>)> {
     let start = Instant::now();
-    let clean = validate_hostname(&q.host).map_err(bad_req)?;
-    let ips = resolve_public_ips(&clean, 443).await.map_err(bad_req)?;
+    let clean = validate_hostname(&q.host).map_err(bad_request)?;
+    let ips = resolve_public_ips(&clean, 443).await.map_err(bad_request)?;
 
     let mut a_records = Vec::new();
     let mut aaaa_records = Vec::new();
@@ -97,9 +95,9 @@ pub async fn inspect_ssl(
     Query(q): Query<HostQuery>,
 ) -> Result<Json<SslInspectResponse>, (StatusCode, Json<ApiError>)> {
     let start = Instant::now();
-    let clean = validate_hostname(&q.host).map_err(bad_req)?;
+    let clean = validate_hostname(&q.host).map_err(bad_request)?;
     let port = q.port.unwrap_or(443);
-    let ips = resolve_public_ips(&clean, port).await.map_err(bad_req)?;
+    let ips = resolve_public_ips(&clean, port).await.map_err(bad_request)?;
 
     let addr = SocketAddr::new(ips[0], port);
     let tcp = timeout(std::time::Duration::from_secs(8), TcpStream::connect(addr))
@@ -120,7 +118,7 @@ pub async fn inspect_ssl(
 
     let connector = TlsConnector::from(Arc::new(config));
     let server_name = ServerName::try_from(clean.clone())
-        .map_err(|_| bad_req("Invalid TLS server name".to_string()))?;
+        .map_err(|_| bad_request("Invalid TLS server name".to_string()))?;
 
     let tls = timeout(
         std::time::Duration::from_secs(8),
@@ -189,9 +187,9 @@ pub async fn inspect_http(
         format!("https://{raw}")
     };
 
-    let mut current_url = Url::parse(&normalized).map_err(|e| bad_req(format!("Invalid URL: {e}")))?;
+    let mut current_url = Url::parse(&normalized).map_err(|e| bad_request(format!("Invalid URL: {e}")))?;
     if !matches!(current_url.scheme(), "http" | "https") {
-        return Err(bad_req("Only http and https URLs are allowed".to_string()));
+        return Err(bad_request("Only http and https URLs are allowed".to_string()));
     }
 
     let client = reqwest::Client::builder()
@@ -208,9 +206,9 @@ pub async fn inspect_http(
     for _ in 0..6 {
         let host = current_url
             .host_str()
-            .ok_or_else(|| bad_req("URL missing host".to_string()))?;
+            .ok_or_else(|| bad_request("URL missing host".to_string()))?;
         let port = current_url.port_or_known_default().unwrap_or(443);
-        let _ = resolve_public_ips(host, port).await.map_err(bad_req)?;
+        let _ = resolve_public_ips(host, port).await.map_err(bad_request)?;
 
         let hop_start = Instant::now();
         let resp = client
@@ -275,10 +273,3 @@ pub async fn inspect_http(
     }))
 }
 
-fn bad_req(msg: String) -> (StatusCode, Json<ApiError>) {
-    (StatusCode::BAD_REQUEST, Json(ApiError { error: msg }))
-}
-
-fn bad_gateway(msg: String) -> (StatusCode, Json<ApiError>) {
-    (StatusCode::BAD_GATEWAY, Json(ApiError { error: msg }))
-}

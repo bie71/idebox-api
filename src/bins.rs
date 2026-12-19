@@ -5,12 +5,11 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::BTreeMap;
 
-use crate::AppState;
+use crate::{helpers::random_id, AppState};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_REQUESTS_PER_BIN: i64 = 100;
@@ -57,19 +56,10 @@ pub struct ListBinRequestsResponse {
     pub requests: Vec<CapturedRequest>,
 }
 
-fn gen_id(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect::<String>()
-        .to_lowercase()
-}
-
 pub async fn create_bin(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<CreateBinResponse>), StatusCode> {
-    let id = gen_id(10);
+    let id = random_id(10);
     let now = Utc::now();
 
     sqlx::query("INSERT INTO webhook_bins (id, created_at) VALUES ($1, $2)")
@@ -129,7 +119,7 @@ async fn capture_inner(
     }
 
     let now = Utc::now();
-    let req_id = gen_id(12);
+    let req_id = random_id(12);
     let query = uri.query().unwrap_or("").to_string();
 
     let mut hdr_map = BTreeMap::new();

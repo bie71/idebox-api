@@ -5,12 +5,15 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use url::Url;
 
-use crate::AppState;
+use crate::{
+    error::{api_err, ApiError},
+    helpers::random_alphanumeric,
+    AppState,
+};
 
 #[derive(Deserialize)]
 pub struct CreateShortRequest {
@@ -35,27 +38,14 @@ pub struct ShortStatsResponse {
     pub last_clicked_at: Option<String>,
 }
 
-#[derive(Serialize)]
-pub struct ShortError {
-    pub error: String,
-}
-
-fn gen_code() -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(6)
-        .map(char::from)
-        .collect()
-}
-
 pub async fn create_short(
     State(state): State<AppState>,
     Json(payload): Json<CreateShortRequest>,
-) -> Result<(StatusCode, Json<ShortLinkResponse>), (StatusCode, Json<ShortError>)> {
+) -> Result<(StatusCode, Json<ShortLinkResponse>), (StatusCode, Json<ApiError>)> {
     let parsed = Url::parse(payload.url.trim())
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "Invalid target URL"))?;
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "Invalid target URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "URL must start with http:// or https://",
         ));
@@ -70,14 +60,14 @@ pub async fn create_short(
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
             {
-                return Err(err(
+                return Err(api_err(
                     StatusCode::BAD_REQUEST,
                     "Custom code must be 3-32 chars (alphanumeric, -, _)",
                 ));
             }
             trimmed
         }
-        _ => gen_code(),
+        _ => random_alphanumeric(6),
     };
 
     let now = Utc::now();
@@ -92,10 +82,10 @@ pub async fn create_short(
     .map_err(|e| {
         if let sqlx::Error::Database(db_err) = &e {
             if db_err.code().as_deref() == Some("23505") {
-                return err(StatusCode::CONFLICT, "Short code already exists");
+                return api_err(StatusCode::CONFLICT, "Short code already exists");
             }
         }
-        err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save short link")
+        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save short link")
     })?;
 
     Ok((
@@ -171,11 +161,3 @@ pub async fn short_stats(
     }))
 }
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ShortError>) {
-    (
-        status,
-        Json(ShortError {
-            error: msg.to_string(),
-        }),
-    )
-}

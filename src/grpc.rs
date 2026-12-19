@@ -30,7 +30,9 @@ use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    proxy::{check_rate_limit, extract_client_ip, ProxyError},
+    error::{bad_gateway, bad_request, ApiError},
+    helpers::client_ip,
+    rate_limit,
     ssrf::resolve_public_ips,
     AppState,
 };
@@ -217,14 +219,6 @@ impl FileResolver for InlineProtoResolver {
             self.google.open_file(name)
         }
     }
-}
-
-fn bad_req(msg: impl Into<String>) -> (StatusCode, Json<ProxyError>) {
-    (StatusCode::BAD_REQUEST, Json(ProxyError { error: msg.into() }))
-}
-
-fn bad_gateway(msg: impl Into<String>) -> (StatusCode, Json<ProxyError>) {
-    (StatusCode::BAD_GATEWAY, Json(ProxyError { error: msg.into() }))
 }
 
 fn grpc_status_name(code: i32) -> &'static str {
@@ -794,16 +788,16 @@ pub async fn grpc_reflect(
     State(state): State<AppState>,
     req_headers: HeaderMap,
     Json(payload): Json<GrpcReflectRequest>,
-) -> Result<Json<GrpcReflectResponse>, (StatusCode, Json<ProxyError>)> {
-    let client_ip = extract_client_ip(&req_headers);
-    check_rate_limit(&state.proxy_rate_limiter, &client_ip).await?;
+) -> Result<Json<GrpcReflectResponse>, (StatusCode, Json<ApiError>)> {
+    let client_ip = client_ip(&req_headers);
+    rate_limit::check_outbound(&state.proxy_rate_limiter, &client_ip).await?;
 
     if let Some(ref proto_src) = payload.proto {
         if !proto_src.trim().is_empty() {
-            let pool = compile_inline_proto(proto_src).map_err(bad_req)?;
+            let pool = compile_inline_proto(proto_src).map_err(bad_request)?;
             let services = list_services_from_pool(&pool);
             if services.is_empty() {
-                return Err(bad_req(
+                return Err(bad_request(
                     "Tidak ada blok `service { ... }` ditemukan pada file .proto",
                 ));
             }
@@ -814,8 +808,8 @@ pub async fn grpc_reflect(
         }
     }
 
-    let (host, port, tls) = parse_target(&payload.target, payload.tls).map_err(bad_req)?;
-    let metadata = sanitize_metadata(&payload.metadata).map_err(bad_req)?;
+    let (host, port, tls) = parse_target(&payload.target, payload.tls).map_err(bad_request)?;
+    let metadata = sanitize_metadata(&payload.metadata).map_err(bad_request)?;
     let pool = fetch_reflection_pool(&host, port, tls, &metadata, None)
         .await
         .map_err(bad_gateway)?;
@@ -831,22 +825,22 @@ pub async fn grpc_invoke(
     State(state): State<AppState>,
     req_headers: HeaderMap,
     Json(payload): Json<GrpcInvokeRequest>,
-) -> Result<Json<GrpcInvokeResponse>, (StatusCode, Json<ProxyError>)> {
-    let client_ip = extract_client_ip(&req_headers);
-    check_rate_limit(&state.proxy_rate_limiter, &client_ip).await?;
+) -> Result<Json<GrpcInvokeResponse>, (StatusCode, Json<ApiError>)> {
+    let client_ip = client_ip(&req_headers);
+    rate_limit::check_outbound(&state.proxy_rate_limiter, &client_ip).await?;
 
-    let (host, port, tls) = parse_target(&payload.target, payload.tls).map_err(bad_req)?;
+    let (host, port, tls) = parse_target(&payload.target, payload.tls).map_err(bad_request)?;
     let service_name = payload.service.trim().trim_start_matches('/');
     let method_name = payload.method.trim().trim_start_matches('/');
     if service_name.is_empty() || method_name.is_empty() {
-        return Err(bad_req("Service dan Method gRPC wajib dipilih".to_string()));
+        return Err(bad_request("Service dan Method gRPC wajib dipilih".to_string()));
     }
 
-    let metadata = sanitize_metadata(&payload.metadata).map_err(bad_req)?;
+    let metadata = sanitize_metadata(&payload.metadata).map_err(bad_request)?;
 
     let pool = if let Some(ref proto_src) = payload.proto {
         if !proto_src.trim().is_empty() {
-            compile_inline_proto(proto_src).map_err(bad_req)?
+            compile_inline_proto(proto_src).map_err(bad_request)?
         } else {
             fetch_reflection_pool(&host, port, tls, &metadata, Some(service_name))
                 .await
@@ -860,18 +854,18 @@ pub async fn grpc_invoke(
 
     let svc = pool
         .get_service_by_name(service_name)
-        .ok_or_else(|| bad_req(format!("Service '{service_name}' tidak ditemukan di schema")))?;
+        .ok_or_else(|| bad_request(format!("Service '{service_name}' tidak ditemukan di schema")))?;
     let method = svc
         .methods()
         .find(|m| m.name() == method_name)
         .ok_or_else(|| {
-            bad_req(format!(
+            bad_request(format!(
                 "Method '{method_name}' tidak ditemukan di service '{service_name}'"
             ))
         })?;
 
     if method.is_client_streaming() || method.is_server_streaming() {
-        return Err(bad_req(format!(
+        return Err(bad_request(format!(
             "Method '{method_name}' adalah streaming RPC. Saat ini gRPC client mendukung Unary RPC."
         )));
     }
@@ -880,14 +874,14 @@ pub async fn grpc_invoke(
         Value::Null => Value::Object(Map::new()),
         Value::String(s) if s.trim().is_empty() => Value::Object(Map::new()),
         Value::String(s) => serde_json::from_str::<Value>(s)
-            .map_err(|e| bad_req(format!("Request body bukan JSON valid: {e}")))?,
+            .map_err(|e| bad_request(format!("Request body bukan JSON valid: {e}")))?,
         other => other.clone(),
     };
 
     let body_json = body_val.to_string();
     let mut deserializer = serde_json::Deserializer::from_str(&body_json);
     let dynamic_req = DynamicMessage::deserialize(method.input(), &mut deserializer)
-        .map_err(|e| bad_req(format!("Request JSON tidak cocok dengan schema {}: {e}", method.input().full_name())))?;
+        .map_err(|e| bad_request(format!("Request JSON tidak cocok dengan schema {}: {e}", method.input().full_name())))?;
 
     let encoded_req = dynamic_req.encode_to_vec();
     let path = format!("/{}/{}", svc.full_name(), method.name());

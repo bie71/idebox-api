@@ -1,34 +1,25 @@
 use axum::{
-    body::Body,
     extract::{Multipart, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::Response,
     Json,
 };
 use chrono::{DateTime, Utc};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-use crate::AppState;
+use crate::{
+    error::{api_err, ApiError},
+    helpers::{client_ip, random_id},
+    AppState,
+};
 
-#[derive(Clone)]
-pub struct DriveConfig {
-    pub client_id: String,
-    pub client_secret: String,
-    pub refresh_token: String,
-    pub folder_id: Option<String>,
-    pub playground_folder_id: Option<String>,
-    pub max_upload_bytes: usize,
-}
+mod drive;
+pub(crate) mod minio;
 
-#[derive(Clone)]
-pub struct CachedAccessToken {
-    pub token: String,
-    pub expires_at: Instant,
-}
+pub use drive::{CachedAccessToken, DriveConfig};
 
 #[derive(Serialize)]
 pub struct MediaStatusResponse {
@@ -61,11 +52,6 @@ pub struct ListMediaResponse {
     pub next_page_token: Option<String>,
 }
 
-#[derive(Serialize)]
-pub struct MediaError {
-    pub error: String,
-}
-
 #[derive(Deserialize)]
 pub struct ListMediaQuery {
     pub q: Option<String>,
@@ -77,17 +63,6 @@ pub struct ListMediaQuery {
 pub struct UpdateMediaPayload {
     pub name: Option<String>,
     pub description: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct OAuthTokenResponse {
-    access_token: String,
-    #[serde(default = "default_expires_in")]
-    expires_in: u64,
-}
-
-fn default_expires_in() -> u64 {
-    3500
 }
 
 #[derive(Deserialize)]
@@ -114,42 +89,6 @@ struct DriveListDto {
     next_page_token: Option<String>,
 }
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<MediaError>) {
-    (
-        status,
-        Json(MediaError {
-            error: msg.to_string(),
-        }),
-    )
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-#[derive(Deserialize)]
-struct DriveFileMetaCheck {
-    #[serde(default)]
-    trashed: bool,
-    #[serde(default)]
-    parents: Vec<String>,
-    #[serde(default)]
-    size: Option<String>,
-}
-
 fn sanitize_filename(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -165,7 +104,7 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-pub(crate) fn valid_drive_id(id: &str) -> bool {
+pub(crate) fn valid_media_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -222,82 +161,15 @@ fn map_local_media_row(row: &sqlx::postgres::PgRow, base_url: &str) -> MediaItem
     }
 }
 
-pub(crate) async fn get_access_token(
-    state: &AppState,
-) -> Result<String, (StatusCode, Json<MediaError>)> {
-    let Some(cfg) = state.drive_config.as_ref() else {
-        return Err(err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Google Drive belum dikonfigurasi di server (set GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN).",
-        ));
-    };
-
-    {
-        let guard = state.drive_token_cache.read().await;
-        if let Some(cached) = guard.as_ref() {
-            if Instant::now() + Duration::from_secs(60) < cached.expires_at {
-                return Ok(cached.token.clone());
-            }
-        }
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
-
-    let resp = client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("client_id", cfg.client_id.as_str()),
-            ("client_secret", cfg.client_secret.as_str()),
-            ("refresh_token", cfg.refresh_token.as_str()),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::error!("google oauth token request failed: {e}");
-            err(
-                StatusCode::BAD_GATEWAY,
-                "Gagal menghubungi Google OAuth2 untuk refresh access token.",
-            )
-        })?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        tracing::error!("google oauth token error ({status}): {body}");
-        return Err(err(
-            StatusCode::BAD_GATEWAY,
-            "Refresh token Google Drive tidak valid atau sudah dicabut. Cek GDRIVE_REFRESH_TOKEN di server.",
-        ));
-    }
-
-    let parsed: OAuthTokenResponse = resp.json().await.map_err(|e| {
-        tracing::error!("google oauth parse error: {e}");
-        err(StatusCode::BAD_GATEWAY, "Respon OAuth2 Google tidak valid.")
-    })?;
-
-    let expires_in = parsed.expires_in.max(120);
-    let mut guard = state.drive_token_cache.write().await;
-    *guard = Some(CachedAccessToken {
-        token: parsed.access_token.clone(),
-        expires_at: Instant::now() + Duration::from_secs(expires_in),
-    });
-
-    Ok(parsed.access_token)
-}
-
 pub async fn media_status(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<MediaStatusResponse>, (StatusCode, Json<MediaError>)> {
+) -> Result<Json<MediaStatusResponse>, (StatusCode, Json<ApiError>)> {
     if crate::auth::verify_admin_request(&state, &headers)
         .await
         .is_none()
     {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
     let (configured, folder_id, max_upload_mb) = if let Some(minio) = state.minio_config.as_ref() {
@@ -323,12 +195,12 @@ pub async fn list_media(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListMediaQuery>,
-) -> Result<Json<ListMediaResponse>, (StatusCode, Json<MediaError>)> {
+) -> Result<Json<ListMediaResponse>, (StatusCode, Json<ApiError>)> {
     if crate::auth::verify_admin_request(&state, &headers)
         .await
         .is_none()
     {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
     let limit = crate::pagination::clamp_limit(
@@ -365,7 +237,7 @@ pub async fn list_media(
         .await
         .map_err(|e| {
             tracing::error!("list local media failed: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat daftar file lokal.")
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat daftar file lokal.")
         })?;
         let has_more = rows.len() as i64 > limit;
         let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
@@ -402,7 +274,7 @@ pub async fn list_media(
         }));
     };
 
-    let token = get_access_token(&state).await?;
+    let token = drive::get_access_token(&state).await?;
 
     let mut q_parts = vec!["trashed = false".to_string()];
     if let Some(folder) = cfg.folder_id.as_deref() {
@@ -432,7 +304,7 @@ pub async fn list_media(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
 
     let resp = client
         .get("https://www.googleapis.com/drive/v3/files")
@@ -442,13 +314,13 @@ pub async fn list_media(
         .await
         .map_err(|e| {
             tracing::error!("drive list failed: {e}");
-            err(StatusCode::BAD_GATEWAY, "Gagal memuat daftar file dari Google Drive.")
+            api_err(StatusCode::BAD_GATEWAY, "Gagal memuat daftar file dari Google Drive.")
         })?;
 
     if !resp.status().is_success() {
         let body = resp.text().await.unwrap_or_default();
         tracing::error!("drive list error: {body}");
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_GATEWAY,
             "Google Drive menolak permintaan daftar file.",
         ));
@@ -456,7 +328,7 @@ pub async fn list_media(
 
     let dto: DriveListDto = resp.json().await.map_err(|e| {
         tracing::error!("drive list parse error: {e}");
-        err(StatusCode::BAD_GATEWAY, "Gagal membaca respon daftar file Google Drive.")
+        api_err(StatusCode::BAD_GATEWAY, "Gagal membaca respon daftar file Google Drive.")
     })?;
 
     let items: Vec<MediaItem> = dto
@@ -486,9 +358,9 @@ pub async fn upload_media(
     State(state): State<AppState>,
     headers: HeaderMap,
     mut multipart: Multipart,
-) -> Result<(StatusCode, Json<MediaItem>), (StatusCode, Json<MediaError>)> {
+) -> Result<(StatusCode, Json<MediaItem>), (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
     let drive_cfg = state.drive_config.as_ref();
@@ -497,7 +369,7 @@ pub async fn upload_media(
         .map(|c| c.max_upload_bytes)
         .or_else(|| drive_cfg.map(|c| c.max_upload_bytes))
     else {
-        return Err(err(
+        return Err(api_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "Penyimpanan media (Google Drive / MinIO) belum dikonfigurasi di server.",
         ));
@@ -515,7 +387,7 @@ pub async fn upload_media(
         if let Some(p) = temp_path.take() {
             let _ = std::fs::remove_file(p);
         }
-        err(
+        api_err(
             StatusCode::BAD_REQUEST,
             &format!("Gagal membaca multipart form: {e}"),
         )
@@ -525,10 +397,10 @@ pub async fn upload_media(
             original_name = field.file_name().map(|s| s.to_string());
             content_type = field.content_type().map(|s| s.to_string());
 
-            let rand_suffix: u64 = rand::thread_rng().gen();
+            let rand_suffix = random_id(8);
             let path = std::env::temp_dir().join(format!("idebox-upload-{rand_suffix}.tmp"));
             let mut tmp_file = tokio::fs::File::create(&path).await.map_err(|_| {
-                err(
+                api_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Gagal membuat file sementara untuk streaming upload.",
                 )
@@ -537,7 +409,7 @@ pub async fn upload_media(
 
             while let Some(chunk) = field.chunk().await.map_err(|e| {
                 let _ = std::fs::remove_file(&path);
-                err(
+                api_err(
                     StatusCode::BAD_REQUEST,
                     &format!("Gagal membaca stream file: {e}"),
                 )
@@ -546,7 +418,7 @@ pub async fn upload_media(
                 if total_bytes > max_bytes as u64 {
                     drop(tmp_file);
                     let _ = tokio::fs::remove_file(&path).await;
-                    return Err(err(
+                    return Err(api_err(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         &format!("Ukuran file melebihi batas maksimal {} MB.", max_mb),
                     ));
@@ -555,7 +427,7 @@ pub async fn upload_media(
                     drop(tmp_file);
                     let _ = tokio::fs::remove_file(&path).await;
                     tracing::error!("temp file write failed: {e}");
-                    return Err(err(
+                    return Err(api_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "Gagal menulis file sementara di server.",
                     ));
@@ -577,7 +449,7 @@ pub async fn upload_media(
     }
 
     let Some(path) = temp_path else {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Field 'file' wajib disertakan pada multipart/form-data.",
         ));
@@ -585,7 +457,7 @@ pub async fn upload_media(
 
     if total_bytes == 0 {
         let _ = tokio::fs::remove_file(&path).await;
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "File kosong tidak dapat diunggah.",
         ));
@@ -604,22 +476,18 @@ pub async fn upload_media(
             Err(e) => {
                 let _ = tokio::fs::remove_file(&path).await;
                 tracing::error!("local upload read failed: {e}");
-                return Err(err(
+                return Err(api_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Gagal membaca file sementara upload.",
                 ));
             }
         };
         let _ = tokio::fs::remove_file(&path).await;
-        let object_id = format!(
-            "m{}{:x}",
-            Utc::now().timestamp_millis(),
-            rand::thread_rng().gen::<u64>()
-        );
+        let object_id = format!("m{}", random_id(20));
         if let Err((code, msg)) =
-            crate::minio::put_object(minio, &object_id, &mime, bytes).await
+            minio::put_object(minio, &object_id, &mime, bytes).await
         {
-            return Err(err(code, &msg));
+            return Err(api_err(code, &msg));
         }
         if let Err(e) = sqlx::query(
             "INSERT INTO media_objects (id, name, object_key, mime_type, size_bytes, is_public)
@@ -635,8 +503,8 @@ pub async fn upload_media(
         .await
         {
             tracing::error!("local media insert failed: {e}");
-            let _ = crate::minio::delete_object(minio, &object_id).await;
-            return Err(err(
+            let _ = minio::delete_object(minio, &object_id).await;
+            return Err(api_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Gagal mencatat metadata file lokal.",
             ));
@@ -659,7 +527,7 @@ pub async fn upload_media(
             direct_url: proxy_url.clone(),
             proxy_url,
         };
-        let ip = extract_client_ip(&headers);
+        let ip = client_ip(&headers);
         crate::logs::record_log(
             &state.db,
             "media.uploaded",
@@ -676,13 +544,13 @@ pub async fn upload_media(
 
     let Some(cfg) = drive_cfg else {
         let _ = tokio::fs::remove_file(&path).await;
-        return Err(err(
+        return Err(api_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "Google Drive belum dikonfigurasi di server.",
         ));
     };
 
-    let token = match get_access_token(&state).await {
+    let token = match drive::get_access_token(&state).await {
         Ok(t) => t,
         Err(e) => {
             let _ = tokio::fs::remove_file(&path).await;
@@ -704,7 +572,7 @@ pub async fn upload_media(
         Ok(c) => c,
         Err(_) => {
             let _ = tokio::fs::remove_file(&path).await;
-            return Err(err(
+            return Err(api_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "HTTP client init error",
             ));
@@ -733,7 +601,7 @@ pub async fn upload_media(
         Err(e) => {
             let _ = tokio::fs::remove_file(&path).await;
             tracing::error!("drive resumable init failed: {e}");
-            return Err(err(
+            return Err(api_err(
                 StatusCode::BAD_GATEWAY,
                 "Gagal memulai sesi upload ke Google Drive.",
             ));
@@ -744,7 +612,7 @@ pub async fn upload_media(
         let body = init_resp.text().await.unwrap_or_default();
         let _ = tokio::fs::remove_file(&path).await;
         tracing::error!("drive resumable init error: {body}");
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_GATEWAY,
             "Google Drive menolak inisialisasi upload. Pastikan scope Drive & folder ID valid.",
         ));
@@ -759,7 +627,7 @@ pub async fn upload_media(
         Some(uri) => uri,
         None => {
             let _ = tokio::fs::remove_file(&path).await;
-            return Err(err(
+            return Err(api_err(
                 StatusCode::BAD_GATEWAY,
                 "Google Drive tidak mengembalikan Location URI untuk resumable upload.",
             ));
@@ -771,7 +639,7 @@ pub async fn upload_media(
         Ok(f) => f,
         Err(_) => {
             let _ = tokio::fs::remove_file(&path).await;
-            return Err(err(
+            return Err(api_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Gagal membuka file sementara untuk dikirim ke Google Drive.",
             ));
@@ -791,13 +659,13 @@ pub async fn upload_media(
 
     let upload_resp = upload_resp.map_err(|e| {
         tracing::error!("drive upload failed: {e}");
-        err(StatusCode::BAD_GATEWAY, "Gagal mengunggah file ke Google Drive.")
+        api_err(StatusCode::BAD_GATEWAY, "Gagal mengunggah file ke Google Drive.")
     })?;
 
     if !upload_resp.status().is_success() {
         let body = upload_resp.text().await.unwrap_or_default();
         tracing::error!("drive upload error: {body}");
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_GATEWAY,
             "Google Drive menolak upload file. Pastikan kuota Drive mencukupi.",
         ));
@@ -805,7 +673,7 @@ pub async fn upload_media(
 
     let dto: DriveFileDto = upload_resp.json().await.map_err(|e| {
         tracing::error!("drive upload parse error: {e}");
-        err(StatusCode::BAD_GATEWAY, "Respon upload Google Drive tidak valid.")
+        api_err(StatusCode::BAD_GATEWAY, "Respon upload Google Drive tidak valid.")
     })?;
 
     if make_public {
@@ -828,7 +696,7 @@ pub async fn upload_media(
     }
 
     let item = map_drive_file(dto, &state.public_base_url);
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "media.uploaded",
@@ -846,18 +714,18 @@ pub async fn update_media(
     headers: HeaderMap,
     Path(file_id): Path<String>,
     Json(payload): Json<UpdateMediaPayload>,
-) -> Result<Json<MediaItem>, (StatusCode, Json<MediaError>)> {
+) -> Result<Json<MediaItem>, (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
-    if !valid_drive_id(&file_id) {
-        return Err(err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
+    if !valid_media_id(&file_id) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
     }
 
     if state.minio_config.is_some() {
         if payload.name.is_none() && payload.description.is_none() {
-            return Err(err(
+            return Err(api_err(
                 StatusCode::BAD_REQUEST,
                 "Minimal satu field (name atau description) harus diisi.",
             ));
@@ -889,13 +757,13 @@ pub async fn update_media(
         }
         .map_err(|e| {
             tracing::error!("update local media failed: {e}");
-            err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui file lokal.")
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui file lokal.")
         })?;
         let Some(row) = row else {
-            return Err(err(StatusCode::NOT_FOUND, "File tidak ditemukan."));
+            return Err(api_err(StatusCode::NOT_FOUND, "File tidak ditemukan."));
         };
         let item = map_local_media_row(&row, &state.public_base_url);
-        let ip = extract_client_ip(&headers);
+        let ip = client_ip(&headers);
         crate::logs::record_log(
             &state.db,
             "media.updated",
@@ -918,17 +786,17 @@ pub async fn update_media(
         patch_body.insert("description".to_string(), serde_json::Value::String(desc));
     }
     if patch_body.is_empty() {
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Minimal satu field (name atau description) harus diisi.",
         ));
     }
 
-    let token = get_access_token(&state).await?;
+    let token = drive::get_access_token(&state).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
 
     let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
     let resp = client
@@ -943,14 +811,14 @@ pub async fn update_media(
         .await
         .map_err(|e| {
             tracing::error!("drive update failed: {e}");
-            err(StatusCode::BAD_GATEWAY, "Gagal memperbarui metadata file di Google Drive.")
+            api_err(StatusCode::BAD_GATEWAY, "Gagal memperbarui metadata file di Google Drive.")
         })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         tracing::error!("drive update error ({status}): {body}");
-        return Err(err(
+        return Err(api_err(
             if status == reqwest::StatusCode::NOT_FOUND {
                 StatusCode::NOT_FOUND
             } else {
@@ -963,10 +831,10 @@ pub async fn update_media(
     let dto: DriveFileDto = resp
         .json()
         .await
-        .map_err(|_| err(StatusCode::BAD_GATEWAY, "Respon update Google Drive tidak valid."))?;
+        .map_err(|_| api_err(StatusCode::BAD_GATEWAY, "Respon update Google Drive tidak valid."))?;
 
     let item = map_drive_file(dto, &state.public_base_url);
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "media.updated",
@@ -983,13 +851,13 @@ pub async fn delete_media(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(file_id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<MediaError>)> {
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     let Some(admin_user) = crate::auth::verify_admin_request(&state, &headers).await else {
-        return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
-    if !valid_drive_id(&file_id) {
-        return Err(err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
+    if !valid_media_id(&file_id) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
     }
 
     if let Some(minio) = state.minio_config.as_ref() {
@@ -997,10 +865,10 @@ pub async fn delete_media(
             .bind(&file_id)
             .execute(&state.db)
             .await;
-        if let Err(e) = crate::minio::delete_object(minio, &file_id).await {
+        if let Err(e) = minio::delete_object(minio, &file_id).await {
             tracing::warn!("local media delete failed for {file_id}: {e}");
         }
-        let ip = extract_client_ip(&headers);
+        let ip = client_ip(&headers);
         crate::logs::record_log(
             &state.db,
             "media.deleted",
@@ -1012,11 +880,11 @@ pub async fn delete_media(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let token = get_access_token(&state).await?;
+    let token = drive::get_access_token(&state).await?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error"))?;
 
     let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
     let resp = client
@@ -1026,19 +894,19 @@ pub async fn delete_media(
         .await
         .map_err(|e| {
             tracing::error!("drive delete failed: {e}");
-            err(StatusCode::BAD_GATEWAY, "Gagal menghapus file di Google Drive.")
+            api_err(StatusCode::BAD_GATEWAY, "Gagal menghapus file di Google Drive.")
         })?;
 
     if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
         let body = resp.text().await.unwrap_or_default();
         tracing::error!("drive delete error: {body}");
-        return Err(err(
+        return Err(api_err(
             StatusCode::BAD_GATEWAY,
             "Google Drive menolak penghapusan file.",
         ));
     }
 
-    let ip = extract_client_ip(&headers);
+    let ip = client_ip(&headers);
     crate::logs::record_log(
         &state.db,
         "media.deleted",
@@ -1055,7 +923,7 @@ pub async fn serve_media(
     State(state): State<AppState>,
     Path(file_id): Path<String>,
 ) -> Result<Response, StatusCode> {
-    if !valid_drive_id(&file_id) {
+    if !valid_media_id(&file_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -1071,275 +939,60 @@ pub async fn serve_media(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    stream_drive_file_response(&state, &file_id, "public, max-age=86400").await
+    stream_file_response(&state, &file_id, "public, max-age=86400").await
 }
 
-pub(crate) async fn stream_drive_file_response(
+
+
+/// Storage-backed media serving: local MinIO when configured, otherwise Google Drive.
+pub(crate) async fn stream_file_response(
     state: &AppState,
     file_id: &str,
     cache_control: &'static str,
 ) -> Result<Response, StatusCode> {
-    if !valid_drive_id(file_id) {
+    if !valid_media_id(file_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
-
     if let Some(minio) = state.minio_config.as_ref() {
-        return crate::minio::stream_object_response(minio, file_id, cache_control).await;
+        return minio::stream_object_response(minio, file_id, cache_control).await;
     }
-
-    let Some(cfg) = state.drive_config.as_ref() else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    };
-
-    let token = get_access_token(state)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
-
-    // Verify file metadata first: must not be trashed, within size limit,
-    // and strictly confined inside GDRIVE_FOLDER_ID when configured.
-    let meta_resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .query(&[("fields", "trashed,parents,size")])
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-
-    if meta_resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if !meta_resp.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-
-    let meta: DriveFileMetaCheck = meta_resp
-        .json()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-
-    if meta.trashed {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let allowed_folders: Vec<&str> = [
-        cfg.folder_id.as_deref(),
-        cfg.playground_folder_id.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !allowed_folders.is_empty()
-        && !meta
-            .parents
-            .iter()
-            .any(|p| allowed_folders.iter().any(|f| f == p))
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if let Some(sz) = meta.size.as_deref().and_then(|s| s.parse::<usize>().ok()) {
-        if sz > cfg.max_upload_bytes {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-    }
-
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .query(&[("alt", "media")])
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if !resp.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache_control)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
-        );
-
-    if let Some(cl) = resp.headers().get(reqwest::header::CONTENT_LENGTH).cloned() {
-        builder = builder.header(header::CONTENT_LENGTH, cl);
-    }
-
-    builder
-        .body(Body::from_stream(resp.bytes_stream()))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    drive::stream_drive_file_response(state, file_id, cache_control).await
 }
 
-pub(crate) async fn upload_bytes_to_drive(
+/// Storage-backed object upload: local MinIO when configured, otherwise Google Drive.
+pub(crate) async fn upload_object(
     state: &AppState,
     filename: &str,
     mime: &str,
     bytes: Vec<u8>,
     folder_id: Option<&str>,
     make_public: bool,
+    key_prefix: &str,
 ) -> Result<String, (StatusCode, String)> {
-    let token = get_access_token(state)
-        .await
-        .map_err(|(code, Json(e))| (code, e.error))?;
-
-    let total_bytes = bytes.len();
-    let mut metadata = serde_json::json!({
-        "name": sanitize_filename(filename),
-    });
-    if let Some(folder) = folder_id {
-        metadata["parents"] = serde_json::json!([folder]);
+    if let Some(minio) = state.minio_config.as_ref() {
+        let key = format!("{key_prefix}{}", random_id(20));
+        minio::put_object(minio, &key, mime, bytes).await?;
+        Ok(key)
+    } else {
+        drive::upload_bytes_to_drive(state, filename, mime, bytes, folder_id, make_public).await
     }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "HTTP client init error".to_string()))?;
-
-    let init_resp = client
-        .post("https://www.googleapis.com/upload/drive/v3/files")
-        .bearer_auth(&token)
-        .query(&[("uploadType", "resumable"), ("fields", "id")])
-        .header("X-Upload-Content-Type", mime)
-        .header("X-Upload-Content-Length", total_bytes.to_string())
-        .json(&metadata)
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::error!("playground drive init failed: {e}");
-            (StatusCode::BAD_GATEWAY, "Gagal menghubungi Google Drive.".to_string())
-        })?;
-
-    if !init_resp.status().is_success() {
-        let body = init_resp.text().await.unwrap_or_default();
-        tracing::error!("playground drive init error: {body}");
-        return Err((StatusCode::BAD_GATEWAY, "Google Drive menolak inisialisasi upload.".to_string()));
-    }
-
-    let upload_uri = init_resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .ok_or_else(|| {
-            (StatusCode::BAD_GATEWAY, "Google Drive tidak mengembalikan Location URI.".to_string())
-        })?;
-
-    let upload_resp = client
-        .put(&upload_uri)
-        .header(reqwest::header::CONTENT_TYPE, mime)
-        .header(reqwest::header::CONTENT_LENGTH, total_bytes)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::error!("playground drive upload failed: {e}");
-            (StatusCode::BAD_GATEWAY, "Gagal mengunggah gambar ke Google Drive.".to_string())
-        })?;
-
-    if !upload_resp.status().is_success() {
-        let body = upload_resp.text().await.unwrap_or_default();
-        tracing::error!("playground drive upload error: {body}");
-        return Err((StatusCode::BAD_GATEWAY, "Google Drive menolak upload gambar.".to_string()));
-    }
-
-    #[derive(Deserialize)]
-    struct CreatedId {
-        id: String,
-    }
-    let created: CreatedId = upload_resp.json().await.map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "Respon upload Google Drive tidak valid.".to_string())
-    })?;
-
-    if make_public {
-        let perm_url = format!("https://www.googleapis.com/drive/v3/files/{}/permissions", created.id);
-        if let Err(e) = client
-            .post(&perm_url)
-            .bearer_auth(&token)
-            .json(&serde_json::json!({ "role": "reader", "type": "anyone" }))
-            .send()
-            .await
-        {
-            tracing::warn!("failed to set public permission for {}: {e}", created.id);
-        }
-    }
-
-    Ok(created.id)
 }
 
-pub(crate) async fn sync_drive_anyone_permission(
-    state: &AppState,
-    file_id: &str,
-    make_public: bool,
-) {
+/// Sync public visibility; MinIO serves through authenticated proxy so no-op.
+pub(crate) async fn sync_public_access(state: &AppState, file_id: &str, make_public: bool) {
     if state.minio_config.is_some() {
         return;
     }
-    if !valid_drive_id(file_id) {
-        return;
-    }
-    let Ok(token) = get_access_token(state).await else {
-        return;
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
-        return;
-    };
-    if make_public {
-        let perm_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}/permissions");
-        let _ = client
-            .post(&perm_url)
-            .bearer_auth(&token)
-            .json(&serde_json::json!({ "role": "reader", "type": "anyone" }))
-            .send()
-            .await;
-    } else {
-        let perm_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}/permissions/anyoneWithLink");
-        let _ = client.delete(&perm_url).bearer_auth(&token).send().await;
-    }
+    drive::sync_drive_anyone_permission(state, file_id, make_public).await;
 }
 
-pub(crate) async fn delete_drive_file_best_effort(state: &AppState, file_id: &str) {
-    if !valid_drive_id(file_id) {
-        return;
-    }
+/// Best-effort storage delete across local MinIO or Google Drive.
+pub(crate) async fn delete_object_best_effort(state: &AppState, file_id: &str) {
     if let Some(minio) = state.minio_config.as_ref() {
-        if let Err(e) = crate::minio::delete_object(minio, file_id).await {
+        if let Err(e) = minio::delete_object(minio, file_id).await {
             tracing::warn!("best-effort minio delete failed for {file_id}: {e}");
         }
         return;
     }
-    let Ok(token) = get_access_token(state).await else {
-        return;
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
-        return;
-    };
-    let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
-    if let Err(e) = client.delete(&url).bearer_auth(&token).send().await {
-        tracing::warn!("best-effort drive delete failed for {file_id}: {e}");
-    }
+    drive::delete_drive_file_best_effort(state, file_id).await;
 }
