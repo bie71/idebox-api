@@ -350,6 +350,23 @@ pub async fn close_account(
     .await
     .unwrap_or_default();
 
+    let inbox_media_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT media_file_id
+         FROM playground_inbox_messages
+         WHERE media_file_id <> ''
+           AND (
+             sender_id = $1
+             OR conversation_id IN (
+               SELECT id FROM playground_inbox_conversations
+               WHERE user_low_id = $1 OR user_high_id = $1
+             )
+           )",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
     let avatar_fid: String =
         sqlx::query_scalar("SELECT avatar_file_id FROM playground_users WHERE id = $1")
             .bind(user.id)
@@ -375,7 +392,11 @@ pub async fn close_account(
     }
 
     let mut seen = std::collections::HashSet::new();
-    for fid in media_ids.into_iter().chain(std::iter::once(avatar_fid)) {
+    for fid in media_ids
+        .into_iter()
+        .chain(inbox_media_ids)
+        .chain(std::iter::once(avatar_fid))
+    {
         if !fid.is_empty() && seen.insert(fid.clone()) {
             crate::media::delete_object_best_effort(&state, &fid).await;
         }

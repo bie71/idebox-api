@@ -69,10 +69,13 @@ pub async fn upload_playground_media(
     .await
     .unwrap_or(0);
 
-    if daily_count >= MAX_DAILY_UPLOADS_PER_USER {
+    if daily_count >= state.max_daily_uploads_per_user {
         return Err(action_err(
             StatusCode::TOO_MANY_REQUESTS,
-            "Batas upload harian Anda (20 gambar/hari) telah tercapai.",
+            format!(
+                "Batas upload harian Anda ({} gambar/hari) telah tercapai.",
+                state.max_daily_uploads_per_user
+            ),
         ));
     }
 
@@ -92,10 +95,13 @@ pub async fn upload_playground_media(
                 while let Some(chunk) = field.chunk().await.map_err(|_| {
                     action_err(StatusCode::BAD_REQUEST, "Gagal membaca stream file gambar.")
                 })? {
-                    if buf.len() + chunk.len() > MAX_IMAGE_BYTES {
+                    if buf.len() + chunk.len() > state.max_image_bytes {
                         return Err(action_err(
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            "Ukuran gambar maksimal 5 MB.",
+                            format!(
+                                "Ukuran gambar maksimal {} MB.",
+                                state.max_image_bytes / (1024 * 1024)
+                            ),
                         ));
                     }
                     buf.extend_from_slice(&chunk);
@@ -279,7 +285,7 @@ pub async fn upload_profile_avatar(
     .await
     .unwrap_or(0);
 
-    if daily_count >= MAX_DAILY_UPLOADS_PER_USER {
+    if daily_count >= state.max_daily_uploads_per_user {
         return Err(action_err(
             StatusCode::TOO_MANY_REQUESTS,
             "Batas upload harian Anda telah tercapai.",
@@ -295,10 +301,13 @@ pub async fn upload_profile_avatar(
             while let Some(chunk) = field.chunk().await.map_err(|_| {
                 action_err(StatusCode::BAD_REQUEST, "Gagal membaca stream file gambar.")
             })? {
-                if buf.len() + chunk.len() > MAX_IMAGE_BYTES {
+                if buf.len() + chunk.len() > state.max_image_bytes {
                     return Err(action_err(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        "Ukuran foto profil maksimal 5 MB.",
+                        format!(
+                            "Ukuran foto profil maksimal {} MB.",
+                            state.max_image_bytes / (1024 * 1024)
+                        ),
                     ));
                 }
                 buf.extend_from_slice(&chunk);

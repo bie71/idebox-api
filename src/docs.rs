@@ -428,7 +428,7 @@ fn default_seed_docs() -> Vec<SeedDoc> {
 | Layanan | Domain | Hosting / Runtime | Fungsi Utama |
 |---|---|---|---|
 | **Web Portfolio & Tools** | `https://www.idebox.my.id` | GitHub Pages (Static SPA) | Portofolio, 90 Developer Tools, Tech News, Docs, & Admin Dashboard |
-| **Idebox Playground** | `https://playground.idebox.my.id` | VPS — Bun + Vue 3 (`idebox-playground`) | Social feed (teks, styled text, foto Google Drive / MinIO), Google Sign-In, reaction & komentar |
+| **Idebox Playground** | `https://playground.idebox.my.id` | VPS — Bun + Vue 3 (`idebox-playground`) | Social feed (teks, styled text, foto Google Drive / MinIO), Google Sign-In, reaction, komentar & Inbox chat pribadi (view-once) |
 | **Backend API** | `https://api.idebox.my.id` | VPS — Rust (`idebox-api` Quadlet) | REST API CMS, Docs, Playground, Live SSL/DNS/HTTP, Webhook Bin, Shortener, Secret Share, Auth |
 | **Analytics** | `https://analytics.idebox.my.id` | VPS — Umami (Podman Quadlet) | Web analytics ramah privasi tanpa cookie tracking |
 | **Status & Monitoring** | `https://status.idebox.my.id` | VPS — Uptime Kuma v2 (Podman) | Pemantauan uptime & latency layanan secara real-time |
@@ -959,12 +959,12 @@ File aset lokal bawaan (`public/img/*`) tetap dipertahankan apa adanya. Fitur in
 
 | Backend | Aktif Jika | Catatan |
 |---|---|---|
-| **Google Drive** | `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN` terisi dan MinIO tidak lengkap | Folder opsional `GDRIVE_FOLDER_ID` & `GDRIVE_PLAYGROUND_FOLDER_ID` |
-| **MinIO / S3-compatible** | `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` terisi | Bucket dibuat otomatis saat startup; kredensial MinIO tidak pernah dikirim ke browser |
+| **Google Drive** | `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN` terisi dan MinIO tidak lengkap | Folder opsional `GDRIVE_FOLDER_ID`, `GDRIVE_PLAYGROUND_FOLDER_ID` & `GDRIVE_INBOX_FOLDER_ID` (fallback `GDRIVE_FOLDER_ID`) |
+| **MinIO / S3-compatible** | `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` terisi | Bucket dibuat otomatis saat startup; prefix khusus Inbox via `MINIO_INBOX_PREFIX` (default `inbox/`); kredensial MinIO tidak pernah dikirim ke browser |
 
 - Jika **keduanya** dikonfigurasi, **MinIO diprioritaskan** untuk upload, daftar file, dan streaming media. Jika env MinIO hanya terisi sebagian, startup mencatat warning dan MinIO dinonaktifkan.
-- `GET /v1/media/status` mengembalikan detail konfigurasi aktif: `configured`, `storage` (`google_drive`, `minio`, atau `null`), `source` (`env`/`dashboard`/`none`), `folder_id`, `max_upload_mb`, `updated_by`, `updated_at`, status MinIO (endpoint/bucket/region/flag kredensial), dan status Google Drive (client_id/folder/flag secret). Secret tidak pernah dikembalikan.
-- Konfigurasi juga dapat diubah dari Dashboard Admin tab **Media Storage** lewat `PUT /v1/media/config` (langsung aktif tanpa restart) atau dikembalikan ke env lewat `DELETE /v1/media/config`. Config dashboard disimpan terenkripsi AES-256-GCM di tabel `media_config`; kunci diturunkan dari env `MEDIA_CONFIG_KEY` (fallback `ADMIN_TOKEN`).
+- `GET /v1/media/status` mengembalikan detail konfigurasi aktif: `configured`, `storage` (`google_drive`, `minio`, atau `null`), `source` (`env`/`dashboard`/`none`), `folder_id`, `max_upload_mb`, `updated_by`, `updated_at`, status MinIO (endpoint/bucket/region/`inbox_prefix`/flag kredensial), dan status Google Drive (client_id/folder/`playground_folder_id`/`inbox_folder_id`/flag secret). Secret tidak pernah dikembalikan.
+- Konfigurasi juga dapat diubah dari Dashboard Admin tab **Media Storage** lewat `PUT /v1/media/config` (langsung aktif tanpa restart) atau dikembalikan ke env lewat `DELETE /v1/media/config`. Config dashboard disimpan terenkripsi AES-256-GCM di tabel `media_config`; kunci diturunkan dari env `MEDIA_CONFIG_KEY` (fallback `ADMIN_TOKEN`). Form dashboard juga mencakup `inbox_prefix` (MinIO) dan `inbox_folder_id` (Google Drive) untuk folder media Inbox Playground.
 - **Keamanan config dashboard:** hanya role admin; endpoint status/config `Cache-Control: no-store`; secret write-only dan tidak pernah tampil di API/log; `MINIO_ENDPOINT` divalidasi (`http`/`https`, tanpa kredensial/query/fragment, menolak link-local/metadata IP); nama bucket, region, dan folder ID divalidasi; perubahan dicatat di activity log.
 - `MAX_UPLOAD_MB` tetap env-only dan butuh restart.
 - Backend berlaku global. Saat pindah backend, file lama di backend sebelumnya tidak otomatis muncul di daftar dan URL `/v1/media/{id}` lama tidak dilayani. Upload ulang file yang masih dipakai dan perbarui URL di konten. Metadata MinIO ada di tabel PostgreSQL `media_objects`, sedangkan file fisik ada di bucket MinIO—backup keduanya bersamaan.
@@ -1015,6 +1015,9 @@ GDRIVE_CLIENT_ID=xxxx.apps.googleusercontent.com
 GDRIVE_CLIENT_SECRET=GOCSPX-xxxx
 GDRIVE_REFRESH_TOKEN=1//04xxxx
 GDRIVE_FOLDER_ID=1AbCdEfGhIjKlMnOpQrStUvWxYz
+# Opsional: folder khusus Playground & Inbox chat pribadi
+GDRIVE_PLAYGROUND_FOLDER_ID=
+GDRIVE_INBOX_FOLDER_ID=
 MAX_UPLOAD_MB=1024
 ```
 
@@ -1041,6 +1044,8 @@ MINIO_ACCESS_KEY=admin
 MINIO_SECRET_KEY=password123
 MINIO_BUCKET=idebox-media
 MINIO_REGION=us-east-1
+# Opsional: prefix objek khusus Inbox chat pribadi (default inbox/)
+MINIO_INBOX_PREFIX=inbox/
 ```
 
 **Production (Podman Quadlet):**
@@ -1066,6 +1071,8 @@ Environment=MINIO_ACCESS_KEY=admin
 Environment=MINIO_SECRET_KEY=ganti-dengan-secret-kuat
 Environment=MINIO_BUCKET=idebox-media
 Environment=MINIO_REGION=us-east-1
+# Opsional: prefix objek khusus Inbox chat pribadi (default inbox/)
+Environment=MINIO_INBOX_PREFIX=inbox/
 ```
 
 3. Reload systemd, restart `idebox-minio.service` lalu `idebox-api.service`. Bucket `idebox-media` dibuat otomatis saat startup jika belum ada. Cek log `MinIO media storage enabled` dan pastikan `GET /v1/media/status` mengembalikan `configured: true` dengan `storage: "minio"`.
@@ -1081,7 +1088,7 @@ systemctl restart idebox-api
 ```
 
 ### Cara Pakai di Dashboard (`/_manage-data`)
-- Buka tab **Media Storage** untuk melihat status konfigurasi aktif (backend, sumber env/dashboard, endpoint/bucket/folder, status kredensial tanpa secret), mengubah konfigurasi MinIO/Google Drive lewat form (langsung aktif tanpa restart), atau **Reset ke ENV**. Perubahan backend tidak memindahkan file lama—upload ulang dan perbarui URL.
+- Buka tab **Media Storage** untuk melihat status konfigurasi aktif (backend, sumber env/dashboard, endpoint/bucket/folder/prefix Inbox, status kredensial tanpa secret), mengubah konfigurasi MinIO/Google Drive lewat form termasuk **Inbox Prefix** & **Inbox Folder ID** (langsung aktif tanpa restart), atau **Reset ke ENV**. Perubahan backend tidak memindahkan file lama—upload ulang dan perbarui URL.
 - Di tab yang sama, unggah file umum, cari, *rename*, salin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau hapus file. Label backend mengikuti `storage` dari `/v1/media/status`.
 - Gunakan tombol **Upload** langsung di sebelah field **Gambar Hero**, **Gambar Proyek**, **Gambar Blog**, atau **Favicon URL** (di tab **Kontak, Menu & Footer**), lalu klik **Simpan Perubahan**."#,
         },
@@ -1104,6 +1111,7 @@ systemctl restart idebox-api
    - **Teks:** Status teks biasa hingga 2.000 karakter.
    - **Styled Text (ala Facebook):** Kartu status berwarna (maks 220 karakter) dengan 6 preset tema (`ocean`, `sunset`, `emerald`, `violet`, `midnight`, `coral`), 5 gaya font (`classic`, `serif`, `mono`, `script`, `neon`), serta perataan teks (`center` / `left`).
    - **Foto / Gambar:** Upload gambar (JPG, PNG, WebP, atau GIF, maks 5 MB) melalui `POST /v1/playground/media/upload` yang langsung tersimpan ke storage aktif: **Google Drive** (`GDRIVE_PLAYGROUND_FOLDER_ID` atau fallback `GDRIVE_FOLDER_ID`) atau **MinIO** (bucket `MINIO_BUCKET`). Saat post dihapus, file media ikut dihapus.
+   - **Inbox Chat Pribadi (Khusus Teman Mutual):** Chat teks, foto, dan **foto sekali lihat (view-once)** hanya antar teman mutual aktif. Media Inbox disimpan ke folder/prefix khusus: Google Drive `GDRIVE_INBOX_FOLDER_ID` (fallback `GDRIVE_FOLDER_ID`) atau MinIO `MINIO_INBOX_PREFIX` (default `inbox/`). Foto view-once dibuka atomik sekali (`POST /v1/playground/inbox/messages/{id}/open`), dikirim dengan `Cache-Control: no-store`, lalu objeknya dihapus best-effort setelah dibuka. Daftar percakapan & pesan memakai cursor pagination, plus ringkasan unread untuk badge/notifikasi Playground.
 3. **Privasi Postingan (`public` / `friends` / `private`) & Pertemanan Mutual**
    - **Publik:** Terbaca oleh siapa saja termasuk pengunjung *read-only*.
    - **Teman Mutual:** Hanya penulis dan pengguna yang saling terhubung sebagai teman mutual (request + accept) yang dapat melihat, memberi reaction, atau berkomentar.
@@ -1144,6 +1152,14 @@ systemctl restart idebox-api
 | `POST` | `/v1/playground/friends/request` | Google User | Kirim permintaan teman mutual |
 | `POST` | `/v1/playground/friends/{user_id}/accept` | Google User | Terima permintaan teman masuk |
 | `DELETE` | `/v1/playground/friends/{user_id}` | Google User | Tolak, batalkan permintaan, atau putus pertemanan |
+| `GET` | `/v1/playground/inbox/conversations` | Google User | Daftar percakapan Inbox (cursor pagination, unread per peer) |
+| `POST` | `/v1/playground/inbox/conversations` | Google User | Buka / buat percakapan pribadi dengan teman mutual (`user_id`) |
+| `GET` | `/v1/playground/inbox/conversations/{id}/messages` | Google User | Daftar pesan (`cursor` untuk pesan lama, `after_id` untuk polling pesan baru) |
+| `POST` | `/v1/playground/inbox/conversations/{id}/messages` | Google User | Kirim pesan `text`, `image`, atau `view_once` (multipart `file`, maks 5 MB, magic bytes) |
+| `POST` | `/v1/playground/inbox/conversations/{id}/read` | Google User | Tandai percakapan sudah dibaca |
+| `GET` | `/v1/playground/inbox/unread` | Google User | Ringkasan total pesan belum dibaca & pesan terbaru untuk notifikasi |
+| `GET` | `/v1/playground/inbox/media/{id}` | Google User | Stream gambar Inbox biasa (`private, no-store`) |
+| `POST` | `/v1/playground/inbox/messages/{id}/open` | Google User | Buka foto view-once secara atomik (sekali saja, lalu objek dihapus) |
 | `POST` | `/v1/playground/posts/{id}/react` | Google User | Toggle / ganti reaction pada post (cek visibilitas) |
 | `GET` | `/v1/playground/posts/{id}/comments` | Publik / Auth | Daftar komentar pada suatu post (cek visibilitas) |
 | `POST` | `/v1/playground/posts/{id}/comments` | Google User | Tambah komentar baru (cek visibilitas) |

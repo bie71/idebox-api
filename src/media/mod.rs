@@ -29,6 +29,7 @@ pub struct MinioStatusResponse {
     pub endpoint: Option<String>,
     pub bucket: Option<String>,
     pub region: Option<String>,
+    pub inbox_prefix: Option<String>,
     pub access_key_set: bool,
     pub secret_key_set: bool,
 }
@@ -39,6 +40,7 @@ pub struct DriveStatusResponse {
     pub client_id: Option<String>,
     pub folder_id: Option<String>,
     pub playground_folder_id: Option<String>,
+    pub inbox_folder_id: Option<String>,
     pub client_secret_set: bool,
     pub refresh_token_set: bool,
 }
@@ -137,6 +139,7 @@ fn build_media_status(state: &AppState, runtime: &RuntimeMediaConfig) -> MediaSt
             endpoint: Some(cfg.endpoint.clone()),
             bucket: Some(cfg.bucket.clone()),
             region: Some(cfg.region.clone()),
+            inbox_prefix: Some(cfg.inbox_prefix.clone()),
             access_key_set: !cfg.access_key.is_empty(),
             secret_key_set: !cfg.secret_key.is_empty(),
         })
@@ -145,6 +148,7 @@ fn build_media_status(state: &AppState, runtime: &RuntimeMediaConfig) -> MediaSt
             endpoint: None,
             bucket: None,
             region: None,
+            inbox_prefix: None,
             access_key_set: false,
             secret_key_set: false,
         });
@@ -157,6 +161,7 @@ fn build_media_status(state: &AppState, runtime: &RuntimeMediaConfig) -> MediaSt
             client_id: Some(cfg.client_id.clone()),
             folder_id: cfg.folder_id.clone(),
             playground_folder_id: cfg.playground_folder_id.clone(),
+            inbox_folder_id: cfg.inbox_folder_id.clone(),
             client_secret_set: !cfg.client_secret.is_empty(),
             refresh_token_set: !cfg.refresh_token.is_empty(),
         })
@@ -165,6 +170,7 @@ fn build_media_status(state: &AppState, runtime: &RuntimeMediaConfig) -> MediaSt
             client_id: None,
             folder_id: None,
             playground_folder_id: None,
+            inbox_folder_id: None,
             client_secret_set: false,
             refresh_token_set: false,
         });
@@ -202,6 +208,41 @@ pub(crate) fn valid_media_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Stored object key (MinIO keys may contain a server-controlled prefix like `inbox/`).
+pub(crate) fn valid_object_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 200
+        && !key.starts_with('/')
+        && !key.ends_with('/')
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+/// Normalize MinIO inbox folder prefix to a safe trailing-slash key prefix.
+pub(crate) fn normalize_inbox_prefix(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok("inbox/".to_string());
+    }
+    if trimmed.len() > 96 {
+        return Err("MINIO_INBOX_PREFIX maksimal 96 karakter.".to_string());
+    }
+    let valid = trimmed.split('/').all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    });
+    if !valid {
+        return Err("MINIO_INBOX_PREFIX hanya boleh huruf, angka, '-', '_', '.', dan '/'.".to_string());
+    }
+    Ok(format!("{trimmed}/"))
 }
 
 fn map_drive_file(dto: DriveFileDto, base_url: &str) -> MediaItem {
@@ -1045,7 +1086,7 @@ pub(crate) async fn stream_file_response(
     file_id: &str,
     cache_control: &'static str,
 ) -> Result<Response, StatusCode> {
-    if !valid_media_id(file_id) {
+    if !valid_object_key(file_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let runtime = state.media_config.read().await.clone();
@@ -1053,6 +1094,21 @@ pub(crate) async fn stream_file_response(
         return minio::stream_object_response(minio, file_id, cache_control).await;
     }
     drive::stream_drive_file_response(state, file_id, cache_control).await
+}
+
+/// Download an object fully into memory (used for atomic view-once media).
+pub(crate) async fn download_object_bytes(
+    state: &AppState,
+    file_id: &str,
+) -> Result<Vec<u8>, StatusCode> {
+    if !valid_object_key(file_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let runtime = state.media_config.read().await.clone();
+    if let Some(minio) = runtime.storage.minio.as_ref() {
+        return minio::get_object_bytes(minio, file_id).await;
+    }
+    drive::download_drive_file_bytes(state, file_id).await
 }
 
 /// Storage-backed object upload: MinIO when configured, otherwise Google Drive.

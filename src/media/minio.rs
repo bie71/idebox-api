@@ -20,6 +20,7 @@ pub struct MinioConfig {
     pub secret_key: String,
     pub bucket: String,
     pub region: String,
+    pub inbox_prefix: String,
     pub max_upload_bytes: usize,
 }
 
@@ -290,6 +291,34 @@ pub async fn stream_object_response(
     builder
         .body(Body::from_stream(resp.bytes_stream()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn get_object_bytes(cfg: &MinioConfig, key: &str) -> Result<Vec<u8>, StatusCode> {
+    let resp = send_signed(
+        cfg,
+        Method::GET,
+        Some(key),
+        None,
+        None,
+        &sha256_hex(b""),
+        None,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("minio download failed for {key}: {e}");
+        StatusCode::BAD_GATEWAY
+    })?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !resp.status().is_success() {
+        tracing::error!("minio download error for {key}: {}", resp.status());
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 pub async fn delete_object(cfg: &MinioConfig, key: &str) -> Result<(), String> {

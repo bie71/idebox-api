@@ -94,6 +94,34 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(DefaultBodyLimit::max(6 * 1024 * 1024));
 
+    let playground_inbox_router = Router::new()
+        .route(
+            "/v1/playground/inbox/conversations",
+            get(playground::list_inbox_conversations).post(playground::open_inbox_conversation),
+        )
+        .route(
+            "/v1/playground/inbox/conversations/{id}/messages",
+            get(playground::list_inbox_messages).post(playground::send_inbox_message),
+        )
+        .route(
+            "/v1/playground/inbox/conversations/{id}/read",
+            post(playground::mark_inbox_conversation_read),
+        )
+        .route(
+            "/v1/playground/inbox/media/{id}",
+            get(playground::serve_inbox_media),
+        )
+        .route(
+            "/v1/playground/inbox/messages/{id}/open",
+            post(playground::open_inbox_view_once),
+        )
+        .route(
+            "/v1/playground/inbox/unread",
+            get(playground::inbox_unread_summary),
+        )
+        .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
+        .route_layer(middleware::from_fn(no_store_cache));
+
     let proxy_router = Router::new()
         .route("/v1/proxy", post(proxy::proxy_http))
         .route("/v1/grpc/reflect", post(grpc::grpc_reflect))
@@ -250,6 +278,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(proxy_router)
         .merge(upload_router)
         .merge(playground_upload_router)
+        .merge(playground_inbox_router)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

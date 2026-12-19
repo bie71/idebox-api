@@ -8,6 +8,8 @@ pub struct AppConfig {
     pub database_url: String,
     pub public_base_url: String,
     pub max_upload_bytes: usize,
+    pub max_image_bytes: usize,
+    pub max_daily_uploads_per_user: i64,
     pub admin_username: Option<String>,
     pub admin_password: Option<String>,
     pub telegram_bot_token: Option<String>,
@@ -41,6 +43,14 @@ impl AppConfig {
             .unwrap_or(25)
             .clamp(1, 1024);
         let max_upload_bytes = max_upload_mb * 1024 * 1024;
+        let max_image_bytes: usize = non_empty_env("MAX_IMAGE_BYTES")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(5 * 1024 * 1024);
+        let max_daily_uploads_per_user: i64 = non_empty_env("MAX_DAILY_UPLOADS_PER_USER")
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(20);
 
         let drive_config = match (
             non_empty_env("GDRIVE_CLIENT_ID"),
@@ -58,6 +68,7 @@ impl AppConfig {
                     refresh_token,
                     folder_id: non_empty_env("GDRIVE_FOLDER_ID"),
                     playground_folder_id: non_empty_env("GDRIVE_PLAYGROUND_FOLDER_ID"),
+                    inbox_folder_id: non_empty_env("GDRIVE_INBOX_FOLDER_ID"),
                     max_upload_bytes,
                 })
             }
@@ -91,12 +102,20 @@ impl AppConfig {
                         "MinIO dan Google Drive sama-sama dikonfigurasi: MinIO dipakai untuk upload, daftar, dan streaming media."
                     );
                 }
+                let inbox_prefix = crate::media::normalize_inbox_prefix(
+                    non_empty_env("MINIO_INBOX_PREFIX").as_deref().unwrap_or("inbox/"),
+                )
+                .unwrap_or_else(|e| {
+                    tracing::warn!("MINIO_INBOX_PREFIX tidak valid ({}), memakai 'inbox/'", e);
+                    "inbox/".to_string()
+                });
                 Some(MinioConfig {
                     endpoint,
                     access_key,
                     secret_key,
                     bucket,
                     region,
+                    inbox_prefix,
                     max_upload_bytes,
                 })
             }
@@ -129,6 +148,8 @@ impl AppConfig {
             database_url,
             public_base_url,
             max_upload_bytes,
+            max_image_bytes,
+            max_daily_uploads_per_user,
             admin_username: non_empty_env("ADMIN_USERNAME"),
             admin_password: non_empty_env("ADMIN_PASSWORD"),
             telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),

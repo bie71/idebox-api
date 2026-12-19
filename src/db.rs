@@ -222,6 +222,40 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         "ALTER TABLE playground_comments ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
         "CREATE INDEX IF NOT EXISTS idx_playground_comments_post_created
             ON playground_comments(post_id, created_at ASC)",
+        "CREATE TABLE IF NOT EXISTS playground_inbox_conversations (
+            id BIGSERIAL PRIMARY KEY,
+            user_low_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            user_high_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            last_message_id BIGINT NOT NULL DEFAULT 0,
+            last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_read_low_id BIGINT NOT NULL DEFAULT 0,
+            last_read_high_id BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CHECK (user_low_id < user_high_id)
+        )",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_playground_inbox_conversations_pair
+            ON playground_inbox_conversations(user_low_id, user_high_id)",
+        "CREATE INDEX IF NOT EXISTS idx_playground_inbox_conversations_low_recent
+            ON playground_inbox_conversations(user_low_id, last_message_at DESC, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_playground_inbox_conversations_high_recent
+            ON playground_inbox_conversations(user_high_id, last_message_at DESC, id DESC)",
+        "CREATE TABLE IF NOT EXISTS playground_inbox_messages (
+            id BIGSERIAL PRIMARY KEY,
+            conversation_id BIGINT NOT NULL REFERENCES playground_inbox_conversations(id) ON DELETE CASCADE,
+            sender_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            message_type TEXT NOT NULL DEFAULT 'text',
+            content_text TEXT NOT NULL DEFAULT '',
+            media_file_id TEXT NOT NULL DEFAULT '',
+            media_mime TEXT NOT NULL DEFAULT '',
+            media_size BIGINT NOT NULL DEFAULT 0,
+            viewed_at TIMESTAMPTZ,
+            viewed_by INTEGER,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_playground_inbox_messages_conv_id
+            ON playground_inbox_messages(conversation_id, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_playground_inbox_messages_sender_created
+            ON playground_inbox_messages(sender_id, created_at DESC)",
     ];
 
     for sql in statements {

@@ -3,6 +3,7 @@ mod auth;
 mod comments;
 mod common;
 mod friends;
+mod inbox;
 mod media;
 mod posts;
 mod users;
@@ -12,16 +13,15 @@ pub use auth::*;
 pub use comments::*;
 pub use common::*;
 pub use friends::*;
+pub use inbox::*;
 pub use media::*;
 pub use posts::*;
 pub use users::*;
 
 const SESSION_TTL_DAYS: i64 = 14;
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 2000;
 const MAX_STYLED_TEXT_CHARS: usize = 220;
 const MAX_COMMENT_CHARS: usize = 500;
-const MAX_DAILY_UPLOADS_PER_USER: i64 = 20;
 
 const ALLOWED_STYLE_PRESETS: &[&str] = &[
     "ocean",

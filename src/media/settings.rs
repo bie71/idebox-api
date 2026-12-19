@@ -68,6 +68,8 @@ struct StoredMinioConfig {
     secret_key: String,
     bucket: String,
     region: String,
+    #[serde(default)]
+    inbox_prefix: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -77,6 +79,8 @@ struct StoredDriveConfig {
     refresh_token: String,
     folder_id: Option<String>,
     playground_folder_id: Option<String>,
+    #[serde(default)]
+    inbox_folder_id: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -94,6 +98,10 @@ impl StoredMediaConfig {
                 secret_key: cfg.secret_key,
                 bucket: cfg.bucket,
                 region: cfg.region,
+                inbox_prefix: super::normalize_inbox_prefix(
+                    cfg.inbox_prefix.as_deref().unwrap_or("inbox/"),
+                )
+                .unwrap_or_else(|_| "inbox/".to_string()),
                 max_upload_bytes,
             }),
             drive: self.google_drive.map(|cfg| DriveConfig {
@@ -102,6 +110,7 @@ impl StoredMediaConfig {
                 refresh_token: cfg.refresh_token,
                 folder_id: cfg.folder_id,
                 playground_folder_id: cfg.playground_folder_id,
+                inbox_folder_id: cfg.inbox_folder_id,
                 max_upload_bytes,
             }),
         }
@@ -125,6 +134,7 @@ pub struct MinioConfigPayload {
     pub secret_key: Option<String>,
     pub bucket: Option<String>,
     pub region: Option<String>,
+    pub inbox_prefix: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +146,7 @@ pub struct DriveConfigPayload {
     pub refresh_token: Option<String>,
     pub folder_id: Option<String>,
     pub playground_folder_id: Option<String>,
+    pub inbox_folder_id: Option<String>,
 }
 
 pub fn derive_key(secret: Option<&str>) -> Option<[u8; 32]> {
@@ -419,12 +430,22 @@ fn plaintext_from_payload(
             )?;
             let bucket = validate_bucket(input.bucket.as_deref().unwrap_or("idebox-media"))?;
             let region = validate_region(input.region.as_deref().unwrap_or("us-east-1"))?;
+            let existing_prefix = existing.map(|c| c.inbox_prefix.as_str());
+            let raw_prefix = input
+                .inbox_prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(existing_prefix)
+                .unwrap_or("inbox/");
+            let inbox_prefix = Some(super::normalize_inbox_prefix(raw_prefix)?);
             Some(StoredMinioConfig {
                 endpoint,
                 access_key,
                 secret_key,
                 bucket,
                 region,
+                inbox_prefix,
             })
         }
         _ => None,
@@ -451,12 +472,15 @@ fn plaintext_from_payload(
             let folder_id = validate_drive_folder(input.folder_id, "GDRIVE_FOLDER_ID")?;
             let playground_folder_id =
                 validate_drive_folder(input.playground_folder_id, "GDRIVE_PLAYGROUND_FOLDER_ID")?;
+            let inbox_folder_id =
+                validate_drive_folder(input.inbox_folder_id, "GDRIVE_INBOX_FOLDER_ID")?;
             Some(StoredDriveConfig {
                 client_id,
                 client_secret,
                 refresh_token,
                 folder_id,
                 playground_folder_id,
+                inbox_folder_id,
             })
         }
         _ => None,

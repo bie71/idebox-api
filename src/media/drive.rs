@@ -19,6 +19,7 @@ pub struct DriveConfig {
     pub refresh_token: String,
     pub folder_id: Option<String>,
     pub playground_folder_id: Option<String>,
+    pub inbox_folder_id: Option<String>,
     pub max_upload_bytes: usize,
 }
 
@@ -168,6 +169,7 @@ pub(crate) async fn stream_drive_file_response(
     let allowed_folders: Vec<&str> = [
         cfg.folder_id.as_deref(),
         cfg.playground_folder_id.as_deref(),
+        cfg.inbox_folder_id.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -225,6 +227,78 @@ pub(crate) async fn stream_drive_file_response(
     builder
         .body(Body::from_stream(resp.bytes_stream()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub(crate) async fn download_drive_file_bytes(
+    state: &AppState,
+    file_id: &str,
+) -> Result<Vec<u8>, StatusCode> {
+    if !super::valid_media_id(file_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(cfg) = state.media_config.read().await.storage.drive.clone() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let token = get_access_token(state)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}");
+    let meta_resp = client
+        .get(&url)
+        .bearer_auth(&token)
+        .query(&[("fields", "trashed,parents,size")])
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if meta_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !meta_resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let meta: DriveFileMetaCheck = meta_resp.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if meta.trashed {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let allowed_folders: Vec<&str> = [
+        cfg.folder_id.as_deref(),
+        cfg.playground_folder_id.as_deref(),
+        cfg.inbox_folder_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !allowed_folders.is_empty()
+        && !meta.parents.iter().any(|p| allowed_folders.iter().any(|f| f == p))
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(sz) = meta.size.as_deref().and_then(|s| s.parse::<usize>().ok()) {
+        if sz > cfg.max_upload_bytes {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    let resp = client
+        .get(&url)
+        .bearer_auth(&token)
+        .query(&[("alt", "media")])
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    resp.bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 pub(crate) async fn upload_bytes_to_drive(
