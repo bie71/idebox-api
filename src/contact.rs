@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -60,9 +60,16 @@ pub struct ContactMessageItem {
     pub created_at: String,
 }
 
+#[derive(Deserialize)]
+pub struct ListContactMessagesQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ListContactMessagesResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub messages: Vec<ContactMessageItem>,
 }
 
@@ -333,6 +340,7 @@ pub async fn submit_contact(
 pub async fn list_contact_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ListContactMessagesQuery>,
 ) -> Result<Json<ListContactMessagesResponse>, StatusCode> {
     if crate::auth::verify_admin_request(&state, &headers)
         .await
@@ -341,23 +349,40 @@ pub async fn list_contact_messages(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    let limit = crate::pagination::clamp_limit(query.limit, 50, 100);
+    let cursor = crate::pagination::decode_ts_cursor(query.cursor.as_deref());
+    let cursor_ts = cursor.as_ref().map(|(ts, _)| *ts);
+    let cursor_id = cursor.as_ref().map(|(_, id)| id.clone());
+
     let rows = sqlx::query(
         "SELECT id, nama, email, telepon, pesan, remote_ip, telegram_sent, created_at
          FROM contact_messages
-         ORDER BY created_at DESC
-         LIMIT 50",
+         WHERE ($1::bigint IS NULL OR (created_at, id) < (to_timestamp($1::double precision / 1000000.0), $2::text))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3",
     )
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut messages = Vec::with_capacity(rows.len());
-    for row in rows {
+    let has_more = rows.len() as i64 > limit;
+    let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let mut last_cursor: Option<String> = None;
+    let mut messages = Vec::with_capacity(page_rows.len());
+    for row in page_rows {
         let created_at: DateTime<Utc> = row
             .try_get("created_at")
             .unwrap_or_else(|_| Utc::now());
+        let id: String = row.try_get("id").unwrap_or_default();
+        last_cursor = Some(crate::pagination::encode_ts_cursor(
+            created_at.timestamp_micros(),
+            &id,
+        ));
         messages.push(ContactMessageItem {
-            id: row.try_get("id").unwrap_or_default(),
+            id,
             nama: row.try_get("nama").unwrap_or_default(),
             email: row.try_get("email").unwrap_or_default(),
             telepon: row.try_get("telepon").unwrap_or_default(),
@@ -368,10 +393,14 @@ pub async fn list_contact_messages(
         });
     }
 
-    Ok(Json(ListContactMessagesResponse {
-        count: messages.len(),
-        messages,
-    }))
+    let meta = crate::pagination::PageMeta::new(
+        messages.len(),
+        limit,
+        has_more,
+        if has_more { last_cursor } else { None },
+    );
+
+    Ok(Json(ListContactMessagesResponse { meta, messages }))
 }
 
 pub async fn delete_contact_message(

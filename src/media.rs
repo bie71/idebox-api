@@ -53,7 +53,8 @@ pub struct MediaItem {
 pub struct ListMediaResponse {
     pub configured: bool,
     pub max_upload_mb: usize,
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub items: Vec<MediaItem>,
     pub next_page_token: Option<String>,
 }
@@ -301,18 +302,22 @@ pub async fn list_media(
         return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
+    let limit = crate::pagination::clamp_limit(
+        query.limit.map(|v| v as i64),
+        50,
+        100,
+    );
     let Some(cfg) = state.drive_config.as_ref() else {
         return Ok(Json(ListMediaResponse {
             configured: false,
             max_upload_mb: 25,
-            count: 0,
+            meta: crate::pagination::PageMeta::new(0, limit, false, None),
             items: vec![],
             next_page_token: None,
         }));
     };
 
     let token = get_access_token(&state).await?;
-    let limit = query.limit.unwrap_or(50).clamp(1, 100);
 
     let mut q_parts = vec!["trashed = false".to_string()];
     if let Some(folder) = cfg.folder_id.as_deref() {
@@ -375,11 +380,18 @@ pub async fn list_media(
         .map(|f| map_drive_file(f, &state.public_base_url))
         .collect();
     let count = items.len();
+    let has_more = dto.next_page_token.is_some();
+    let meta = crate::pagination::PageMeta::new(
+        count,
+        limit,
+        has_more,
+        dto.next_page_token.clone(),
+    );
 
     Ok(Json(ListMediaResponse {
         configured: true,
         max_upload_mb: cfg.max_upload_bytes / (1024 * 1024),
-        count,
+        meta,
         items,
         next_page_token: dto.next_page_token,
     }))

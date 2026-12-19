@@ -27,13 +27,16 @@ pub struct DocSection {
 
 #[derive(Serialize)]
 pub struct ListDocsResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub items: Vec<DocSection>,
 }
 
 #[derive(Deserialize)]
 pub struct ListDocsQuery {
     pub all: Option<bool>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,26 +145,49 @@ pub async fn list_docs(
     } else {
         false
     };
+    let limit = crate::pagination::clamp_limit(query.limit, 50, 100);
+    let cursor = crate::pagination::decode_pair_cursor(query.cursor.as_deref());
+    let cursor_sort = cursor.as_ref().map(|(sort, _)| *sort);
+    let cursor_id = cursor.as_ref().map(|(_, id)| *id);
 
     let sql = if include_drafts {
         "SELECT id, slug, title, category, badge, summary, content_md, sort_order, published, updated_by, created_at, updated_at
          FROM docs_sections
-         ORDER BY sort_order ASC, id ASC"
+         WHERE ($1::bigint IS NULL OR (sort_order, id) > ($1::bigint, $2::bigint))
+         ORDER BY sort_order ASC, id ASC
+         LIMIT $3"
     } else {
         "SELECT id, slug, title, category, badge, summary, content_md, sort_order, published, updated_by, created_at, updated_at
          FROM docs_sections
          WHERE published = TRUE
-         ORDER BY sort_order ASC, id ASC"
+           AND ($1::bigint IS NULL OR (sort_order, id) > ($1::bigint, $2::bigint))
+         ORDER BY sort_order ASC, id ASC
+         LIMIT $3"
     };
 
     let rows = sqlx::query(sql)
+        .bind(cursor_sort)
+        .bind(cursor_id)
+        .bind(limit + 1)
         .fetch_all(&state.db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let items: Vec<DocSection> = rows.into_iter().map(map_row).collect();
-    let count = items.len();
-    Ok(Json(ListDocsResponse { count, items }))
+    let has_more = rows.len() as i64 > limit;
+    let items: Vec<DocSection> = rows
+        .into_iter()
+        .take(limit as usize)
+        .map(map_row)
+        .collect();
+    let next_cursor = if has_more {
+        items
+            .last()
+            .map(|d| crate::pagination::encode_pair_cursor(d.sort_order as i64, d.id as i64))
+    } else {
+        None
+    };
+    let meta = crate::pagination::PageMeta::new(items.len(), limit, has_more, next_cursor);
+    Ok(Json(ListDocsResponse { meta, items }))
 }
 
 pub async fn create_doc(
@@ -367,7 +393,8 @@ pub async fn reset_default_docs(
 
     let items: Vec<DocSection> = rows.into_iter().map(map_row).collect();
     let count = items.len();
-    Ok(Json(ListDocsResponse { count, items }))
+    let meta = crate::pagination::PageMeta::new(count, count as i64, false, None);
+    Ok(Json(ListDocsResponse { meta, items }))
 }
 
 /// Seeds initial documentation sections into PostgreSQL (using ON CONFLICT DO NOTHING

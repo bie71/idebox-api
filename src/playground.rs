@@ -221,8 +221,16 @@ pub struct FriendUserItem {
     pub since: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct FriendsListQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct FriendsListResponse {
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub friends: Vec<FriendUserItem>,
     pub incoming_requests: Vec<FriendUserItem>,
     pub outgoing_requests: Vec<FriendUserItem>,
@@ -232,11 +240,13 @@ pub struct FriendsListResponse {
 pub struct DiscoverUsersQuery {
     pub q: Option<String>,
     pub limit: Option<i64>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct DiscoverUsersResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub items: Vec<FriendUserItem>,
 }
 
@@ -247,8 +257,8 @@ pub struct FriendRequestPayload {
 
 #[derive(Serialize)]
 pub struct ListPostsResponse {
-    pub count: usize,
-    pub next_cursor: Option<i32>,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub items: Vec<PublicPostItem>,
 }
 
@@ -264,9 +274,16 @@ pub struct PublicCommentItem {
     pub can_delete: bool,
 }
 
+#[derive(Deserialize)]
+pub struct ListCommentsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
 #[derive(Serialize)]
 pub struct ListCommentsResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub items: Vec<PublicCommentItem>,
 }
 
@@ -296,9 +313,16 @@ pub struct AdminPlaygroundUserItem {
     pub reactions_received_count: i64,
 }
 
+#[derive(Deserialize)]
+pub struct AdminListUsersQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct AdminListUsersResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub users: Vec<AdminPlaygroundUserItem>,
 }
 
@@ -312,6 +336,7 @@ pub struct AdminListPostsQuery {
     pub user_id: Option<i32>,
     pub q: Option<String>,
     pub limit: Option<i64>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -368,7 +393,8 @@ pub struct AdminPlaygroundPostItem {
 
 #[derive(Serialize)]
 pub struct AdminListPostsResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub items: Vec<AdminPlaygroundPostItem>,
 }
 
@@ -1126,7 +1152,7 @@ pub async fn list_posts(
 ) -> Result<Json<ListPostsResponse>, StatusCode> {
     let viewer = verify_playground_user(&state, &headers).await;
     let viewer_id = viewer.as_ref().map(|u| u.id);
-    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let limit = crate::pagination::clamp_limit(query.limit, 20, 50);
     let filter = query
         .filter
         .as_deref()
@@ -1140,8 +1166,7 @@ pub async fn list_posts(
 
     if matches!(filter.as_str(), "friends" | "mine") && viewer_id.is_none() {
         return Ok(Json(ListPostsResponse {
-            count: 0,
-            next_cursor: None,
+            meta: crate::pagination::PageMeta::new(0, limit, false, None),
             items: Vec::new(),
         }));
     }
@@ -1193,7 +1218,7 @@ pub async fn list_posts(
     .bind(query.user_id)
     .bind(viewer_id)
     .bind(&filter)
-    .bind(limit)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|e| {
@@ -1201,6 +1226,8 @@ pub async fn list_posts(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let has_more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
     let post_ids: Vec<i32> = rows
         .iter()
         .filter_map(|r| r.try_get::<i32, _>("id").ok())
@@ -1290,17 +1317,14 @@ pub async fn list_posts(
         });
     }
 
-    let next_cursor = if (items.len() as i64) == limit {
-        items.last().map(|p| p.id)
+    let next_cursor = if has_more {
+        items.last().map(|p| p.id.to_string())
     } else {
         None
     };
+    let meta = crate::pagination::PageMeta::new(items.len(), limit, has_more, next_cursor);
 
-    Ok(Json(ListPostsResponse {
-        count: items.len(),
-        next_cursor,
-        items,
-    }))
+    Ok(Json(ListPostsResponse { meta, items }))
 }
 
 pub async fn create_post(
@@ -1828,9 +1852,12 @@ pub async fn list_comments(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(post_id): Path<i32>,
+    Query(query): Query<ListCommentsQuery>,
 ) -> Result<Json<ListCommentsResponse>, StatusCode> {
     let viewer = verify_playground_user(&state, &headers).await;
     let viewer_id = viewer.as_ref().map(|u| u.id);
+    let limit = crate::pagination::clamp_limit(query.limit, 100, 200);
+    let cursor = crate::pagination::parse_i32_cursor(query.cursor.as_deref());
 
     let post_row = sqlx::query(
         "SELECT p.user_id, p.visibility
@@ -1862,14 +1889,19 @@ pub async fn list_comments(
          FROM playground_comments c
          JOIN playground_users u ON u.id = c.user_id
          WHERE c.post_id = $1 AND u.status = 'active'
-         ORDER BY c.created_at ASC, c.id ASC
-         LIMIT 200",
+           AND ($2::int IS NULL OR c.id > $2)
+         ORDER BY c.id ASC
+         LIMIT $3",
     )
     .bind(post_id)
+    .bind(cursor)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    let has_more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
     let viewer_friend_ids = match viewer_id {
         Some(vid) => load_accepted_friend_ids(&state.db, vid).await,
         None => HashSet::new(),
@@ -1914,10 +1946,13 @@ pub async fn list_comments(
         })
         .collect();
 
-    Ok(Json(ListCommentsResponse {
-        count: items.len(),
-        items,
-    }))
+    let next_cursor = if has_more {
+        items.last().map(|c| c.id.to_string())
+    } else {
+        None
+    };
+    let meta = crate::pagination::PageMeta::new(items.len(), limit, has_more, next_cursor);
+    Ok(Json(ListCommentsResponse { meta, items }))
 }
 
 pub async fn create_comment(
@@ -2182,6 +2217,7 @@ pub async fn delete_comment(
 pub async fn admin_list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<AdminListUsersQuery>,
 ) -> Result<Json<AdminListUsersResponse>, StatusCode> {
     if crate::auth::verify_admin_request(&state, &headers)
         .await
@@ -2189,6 +2225,13 @@ pub async fn admin_list_users(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
+
+    let limit = crate::pagination::clamp_limit(query.limit, 50, 100);
+    let cursor = crate::pagination::decode_ts_cursor(query.cursor.as_deref());
+    let cursor_ts = cursor.as_ref().map(|(ts, _)| *ts);
+    let cursor_id = cursor
+        .as_ref()
+        .and_then(|(_, id)| id.parse::<i32>().ok());
 
     let rows = sqlx::query(
         "SELECT u.id, u.email, u.name, u.avatar_url, u.status, u.created_at, u.last_login_at,
@@ -2200,8 +2243,13 @@ pub async fn admin_list_users(
                  JOIN playground_posts p ON p.id = r.post_id
                  WHERE p.user_id = u.id) AS reactions_received_count
          FROM playground_users u
-         ORDER BY u.last_login_at DESC, u.id DESC",
+         WHERE ($1::bigint IS NULL OR (u.last_login_at, u.id) < (to_timestamp($1::double precision / 1000000.0), $2::int))
+         ORDER BY u.last_login_at DESC, u.id DESC
+         LIMIT $3",
     )
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|e| {
@@ -2209,33 +2257,43 @@ pub async fn admin_list_users(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let users: Vec<AdminPlaygroundUserItem> = rows
-        .into_iter()
-        .map(|r| {
-            let created_at: DateTime<Utc> =
-                r.try_get("created_at").unwrap_or_else(|_| Utc::now());
-            let last_login_at: DateTime<Utc> =
-                r.try_get("last_login_at").unwrap_or_else(|_| Utc::now());
-            AdminPlaygroundUserItem {
-                id: r.try_get("id").unwrap_or(0),
-                email: r.try_get("email").unwrap_or_default(),
-                name: r.try_get("name").unwrap_or_default(),
-                avatar_url: r.try_get("avatar_url").unwrap_or_default(),
-                status: r.try_get("status").unwrap_or_default(),
-                created_at: created_at.to_rfc3339(),
-                last_login_at: last_login_at.to_rfc3339(),
-                posts_count: r.try_get("posts_count").unwrap_or(0),
-                comments_count: r.try_get("comments_count").unwrap_or(0),
-                reactions_given_count: r.try_get("reactions_given_count").unwrap_or(0),
-                reactions_received_count: r.try_get("reactions_received_count").unwrap_or(0),
-            }
-        })
-        .collect();
+    let has_more = rows.len() as i64 > limit;
+    let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let mut last_cursor: Option<String> = None;
+    let mut users = Vec::with_capacity(page_rows.len());
+    for r in page_rows {
+        let id: i32 = r.try_get("id").unwrap_or(0);
+        let created_at: DateTime<Utc> =
+            r.try_get("created_at").unwrap_or_else(|_| Utc::now());
+        let last_login_at: DateTime<Utc> =
+            r.try_get("last_login_at").unwrap_or_else(|_| Utc::now());
+        last_cursor = Some(crate::pagination::encode_ts_cursor(
+            last_login_at.timestamp_micros(),
+            &id.to_string(),
+        ));
+        users.push(AdminPlaygroundUserItem {
+            id,
+            email: r.try_get("email").unwrap_or_default(),
+            name: r.try_get("name").unwrap_or_default(),
+            avatar_url: r.try_get("avatar_url").unwrap_or_default(),
+            status: r.try_get("status").unwrap_or_default(),
+            created_at: created_at.to_rfc3339(),
+            last_login_at: last_login_at.to_rfc3339(),
+            posts_count: r.try_get("posts_count").unwrap_or(0),
+            comments_count: r.try_get("comments_count").unwrap_or(0),
+            reactions_given_count: r.try_get("reactions_given_count").unwrap_or(0),
+            reactions_received_count: r.try_get("reactions_received_count").unwrap_or(0),
+        });
+    }
 
-    Ok(Json(AdminListUsersResponse {
-        count: users.len(),
-        users,
-    }))
+    let meta = crate::pagination::PageMeta::new(
+        users.len(),
+        limit,
+        has_more,
+        if has_more { last_cursor } else { None },
+    );
+
+    Ok(Json(AdminListUsersResponse { meta, users }))
 }
 
 pub async fn admin_update_user_status(
@@ -2319,7 +2377,8 @@ pub async fn admin_list_posts(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let limit = crate::pagination::clamp_limit(query.limit, 50, 100);
+    let cursor = crate::pagination::parse_i32_cursor(query.cursor.as_deref());
     let q_pattern = query
         .q
         .as_deref()
@@ -2335,12 +2394,14 @@ pub async fn admin_list_posts(
          JOIN playground_users u ON u.id = p.user_id
          WHERE ($1::int IS NULL OR p.user_id = $1)
            AND ($2::text IS NULL OR p.content_text ILIKE $2 OR u.name ILIKE $2 OR u.email ILIKE $2)
+           AND ($3::int IS NULL OR p.id < $3)
          ORDER BY p.id DESC
-         LIMIT $3",
+         LIMIT $4",
     )
     .bind(query.user_id)
     .bind(q_pattern)
-    .bind(limit)
+    .bind(cursor)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|e| {
@@ -2348,6 +2409,8 @@ pub async fn admin_list_posts(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let has_more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
     let post_ids: Vec<i32> = rows
         .iter()
         .filter_map(|r| r.try_get::<i32, _>("id").ok())
@@ -2470,10 +2533,13 @@ pub async fn admin_list_posts(
         });
     }
 
-    Ok(Json(AdminListPostsResponse {
-        count: items.len(),
-        items,
-    }))
+    let next_cursor = if has_more {
+        items.last().map(|p| p.id.to_string())
+    } else {
+        None
+    };
+    let meta = crate::pagination::PageMeta::new(items.len(), limit, has_more, next_cursor);
+    Ok(Json(AdminListPostsResponse { meta, items }))
 }
 
 pub async fn admin_delete_post(
@@ -2691,37 +2757,57 @@ pub async fn get_playground_user(
 pub async fn list_friends(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<FriendsListQuery>,
 ) -> Result<Json<FriendsListResponse>, StatusCode> {
     let Some(user) = verify_playground_user(&state, &headers).await else {
         return Err(StatusCode::UNAUTHORIZED);
     };
+    let limit = crate::pagination::clamp_limit(query.limit, 100, 200);
+    let cursor = crate::pagination::decode_ts_cursor(query.cursor.as_deref());
+    let cursor_ts = cursor.as_ref().map(|(ts, _)| *ts);
+    let cursor_id = cursor
+        .as_ref()
+        .and_then(|(_, id)| id.parse::<i32>().ok());
 
     let rows = sqlx::query(
-        "SELECT f.requester_id, f.addressee_id, f.status, f.updated_at,
+        "SELECT f.id, f.requester_id, f.addressee_id, f.status, f.updated_at,
                 u.id AS peer_id, u.name AS peer_name, u.avatar_url AS peer_avatar_url
          FROM playground_friendships f
          JOIN playground_users u
            ON u.id = CASE WHEN f.requester_id = $1 THEN f.addressee_id ELSE f.requester_id END
          WHERE (f.requester_id = $1 OR f.addressee_id = $1)
            AND u.status = 'active'
-         ORDER BY f.updated_at DESC, u.name ASC",
+           AND ($2::bigint IS NULL OR (f.updated_at, f.id) < (to_timestamp($2::double precision / 1000000.0), $3::int))
+         ORDER BY f.updated_at DESC, f.id DESC
+         LIMIT $4",
     )
     .bind(user.id)
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    let has_more = rows.len() as i64 > limit;
+    let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let mut last_cursor: Option<String> = None;
     let mut friends = Vec::new();
     let mut incoming_requests = Vec::new();
     let mut outgoing_requests = Vec::new();
 
-    for r in rows {
+    for r in page_rows {
+        let friendship_id: i32 = r.try_get("id").unwrap_or(0);
         let requester_id: i32 = r.try_get("requester_id").unwrap_or(0);
         let status: String = r.try_get("status").unwrap_or_default();
         let updated_at: DateTime<Utc> = r.try_get("updated_at").unwrap_or_else(|_| Utc::now());
         let peer_id: i32 = r.try_get("peer_id").unwrap_or(0);
         let name: String = r.try_get("peer_name").unwrap_or_default();
         let avatar_url: String = r.try_get("peer_avatar_url").unwrap_or_default();
+        last_cursor = Some(crate::pagination::encode_ts_cursor(
+            updated_at.timestamp_micros(),
+            &friendship_id.to_string(),
+        ));
 
         if status == "accepted" {
             friends.push(FriendUserItem {
@@ -2752,7 +2838,16 @@ pub async fn list_friends(
         }
     }
 
+    let count = friends.len() + incoming_requests.len() + outgoing_requests.len();
+    let meta = crate::pagination::PageMeta::new(
+        count,
+        limit,
+        has_more,
+        if has_more { last_cursor } else { None },
+    );
+
     Ok(Json(FriendsListResponse {
+        meta,
         friends,
         incoming_requests,
         outgoing_requests,
@@ -2768,7 +2863,12 @@ pub async fn discover_users(
         return Err(StatusCode::UNAUTHORIZED);
     };
 
-    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let limit = crate::pagination::clamp_limit(query.limit, 20, 50);
+    let cursor = crate::pagination::decode_ts_cursor(query.cursor.as_deref());
+    let cursor_ts = cursor.as_ref().map(|(ts, _)| *ts);
+    let cursor_id = cursor
+        .as_ref()
+        .and_then(|(_, id)| id.parse::<i32>().ok());
     let q_pattern = query
         .q
         .as_deref()
@@ -2777,7 +2877,7 @@ pub async fn discover_users(
         .map(|s| format!("%{s}%"));
 
     let rows = sqlx::query(
-        "SELECT u.id, u.name, u.avatar_url,
+        "SELECT u.id, u.name, u.avatar_url, u.last_login_at,
                 f.status AS rel_status, f.requester_id
          FROM playground_users u
          LEFT JOIN playground_friendships f
@@ -2786,19 +2886,32 @@ pub async fn discover_users(
          WHERE u.id != $1
            AND u.status = 'active'
            AND ($2::text IS NULL OR u.name ILIKE $2)
+           AND ($3::bigint IS NULL OR (u.last_login_at, u.id) < (to_timestamp($3::double precision / 1000000.0), $4::int))
          ORDER BY u.last_login_at DESC, u.id DESC
-         LIMIT $3",
+         LIMIT $5",
     )
     .bind(user.id)
     .bind(q_pattern)
-    .bind(limit)
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let items: Vec<FriendUserItem> = rows
+    let has_more = rows.len() as i64 > limit;
+    let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let mut last_cursor: Option<String> = None;
+    let items: Vec<FriendUserItem> = page_rows
         .into_iter()
         .map(|r| {
+            let id: i32 = r.try_get("id").unwrap_or(0);
+            let last_login_at: DateTime<Utc> =
+                r.try_get("last_login_at").unwrap_or_else(|_| Utc::now());
+            last_cursor = Some(crate::pagination::encode_ts_cursor(
+                last_login_at.timestamp_micros(),
+                &id.to_string(),
+            ));
             let rel_status: Option<String> = r.try_get("rel_status").ok().flatten();
             let requester_id: Option<i32> = r.try_get("requester_id").ok().flatten();
             let relationship = match rel_status.as_deref() {
@@ -2810,7 +2923,7 @@ pub async fn discover_users(
             .to_string();
 
             FriendUserItem {
-                id: r.try_get("id").unwrap_or(0),
+                id,
                 name: r.try_get("name").unwrap_or_default(),
                 avatar_url: r.try_get("avatar_url").unwrap_or_default(),
                 relationship,
@@ -2819,10 +2932,14 @@ pub async fn discover_users(
         })
         .collect();
 
-    Ok(Json(DiscoverUsersResponse {
-        count: items.len(),
-        items,
-    }))
+    let meta = crate::pagination::PageMeta::new(
+        items.len(),
+        limit,
+        has_more,
+        if has_more { last_cursor } else { None },
+    );
+
+    Ok(Json(DiscoverUsersResponse { meta, items }))
 }
 
 #[derive(Serialize)]

@@ -8,6 +8,7 @@ mod inspect;
 mod logs;
 mod media;
 mod news;
+mod pagination;
 mod playground;
 mod proxy;
 mod secret;

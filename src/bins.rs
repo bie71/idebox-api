@@ -1,12 +1,12 @@
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     Json,
 };
 use chrono::{DateTime, Utc};
 use rand::{distributions::Alphanumeric, Rng};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::BTreeMap;
 
@@ -43,10 +43,17 @@ pub struct CapturedRequest {
     pub created_at: String,
 }
 
+#[derive(Deserialize)]
+pub struct ListBinRequestsQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ListBinRequestsResponse {
     pub bin_id: String,
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub requests: Vec<CapturedRequest>,
 }
 
@@ -199,30 +206,48 @@ async fn capture_inner(
 pub async fn list_bin_requests(
     State(state): State<AppState>,
     Path(bin_id): Path<String>,
+    Query(query): Query<ListBinRequestsQuery>,
 ) -> Result<Json<ListBinRequestsResponse>, StatusCode> {
+    let limit = crate::pagination::clamp_limit(query.limit, 100, 200);
+    let cursor = crate::pagination::decode_ts_cursor(query.cursor.as_deref());
+    let cursor_ts = cursor.as_ref().map(|(ts, _)| *ts);
+    let cursor_id = cursor.as_ref().map(|(_, id)| id.clone());
+
     let rows = sqlx::query(
         "SELECT id, method, path, query, headers_json, body, remote_ip, created_at
          FROM webhook_requests
          WHERE bin_id = $1
-         ORDER BY created_at DESC
-         LIMIT 100",
+           AND ($2::bigint IS NULL OR (created_at, id) < (to_timestamp($2::double precision / 1000000.0), $3::text))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4",
     )
     .bind(&bin_id)
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut requests = Vec::with_capacity(rows.len());
-    for row in rows {
+    let has_more = rows.len() as i64 > limit;
+    let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let mut last_cursor: Option<String> = None;
+    let mut requests = Vec::with_capacity(page_rows.len());
+    for row in page_rows {
         let headers_str: String = row.try_get("headers_json").unwrap_or_default();
         let headers: BTreeMap<String, String> =
             serde_json::from_str(&headers_str).unwrap_or_default();
         let created_at: DateTime<Utc> = row
             .try_get("created_at")
             .unwrap_or_else(|_| Utc::now());
+        let id: String = row.try_get("id").unwrap_or_default();
+        last_cursor = Some(crate::pagination::encode_ts_cursor(
+            created_at.timestamp_micros(),
+            &id,
+        ));
 
         requests.push(CapturedRequest {
-            id: row.try_get("id").unwrap_or_default(),
+            id,
             method: row.try_get("method").unwrap_or_default(),
             path: row.try_get("path").unwrap_or_default(),
             query: row.try_get("query").unwrap_or_default(),
@@ -233,9 +258,16 @@ pub async fn list_bin_requests(
         });
     }
 
+    let meta = crate::pagination::PageMeta::new(
+        requests.len(),
+        limit,
+        has_more,
+        if has_more { last_cursor } else { None },
+    );
+
     Ok(Json(ListBinRequestsResponse {
         bin_id,
-        count: requests.len(),
+        meta,
         requests,
     }))
 }

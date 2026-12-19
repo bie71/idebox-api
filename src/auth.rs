@@ -3,7 +3,7 @@ use argon2::{
     Argon2,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -75,9 +75,16 @@ pub struct UserItem {
     pub created_at: String,
 }
 
+#[derive(Deserialize)]
+pub struct ListUsersQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ListUsersResponse {
-    pub count: usize,
+    #[serde(flatten)]
+    pub meta: crate::pagination::PageMeta,
     pub users: Vec<UserItem>,
 }
 
@@ -484,22 +491,33 @@ pub async fn logout(
 pub async fn list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ListUsersQuery>,
 ) -> Result<Json<ListUsersResponse>, StatusCode> {
     if verify_admin_request(&state, &headers).await.is_none() {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
+    let limit = crate::pagination::clamp_limit(query.limit, 50, 100);
+    let cursor = crate::pagination::parse_i32_cursor(query.cursor.as_deref());
+
     let rows = sqlx::query(
         "SELECT id, username, role, permissions, created_at
          FROM admin_users
-         ORDER BY id ASC",
+         WHERE ($1::int IS NULL OR id > $1)
+         ORDER BY id ASC
+         LIMIT $2",
     )
+    .bind(cursor)
+    .bind(limit + 1)
     .fetch_all(&state.db)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut users = Vec::with_capacity(rows.len());
-    for row in rows {
+    let has_more = rows.len() as i64 > limit;
+    let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+
+    let mut users = Vec::with_capacity(page_rows.len());
+    for row in page_rows {
         let role: String = row.try_get("role").unwrap_or_else(|_| "admin".to_string());
         let permissions: Value = if role == "admin" {
             default_permissions_for_role("admin")
@@ -519,10 +537,14 @@ pub async fn list_users(
         });
     }
 
-    Ok(Json(ListUsersResponse {
-        count: users.len(),
-        users,
-    }))
+    let next_cursor = if has_more {
+        users.last().map(|u| u.id.to_string())
+    } else {
+        None
+    };
+    let meta = crate::pagination::PageMeta::new(users.len(), limit, has_more, next_cursor);
+
+    Ok(Json(ListUsersResponse { meta, users }))
 }
 
 pub async fn create_user(
