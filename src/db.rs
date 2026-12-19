@@ -138,6 +138,19 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
         )",
         "CREATE INDEX IF NOT EXISTS idx_playground_sessions_expires
             ON playground_sessions(expires_at)",
+        "CREATE TABLE IF NOT EXISTS media_objects (
+            seq BIGSERIAL PRIMARY KEY,
+            id TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            object_key TEXT UNIQUE NOT NULL,
+            mime_type TEXT NOT NULL,
+            size_bytes BIGINT NOT NULL,
+            is_public BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_media_objects_created
+            ON media_objects(seq DESC)",
         "CREATE TABLE IF NOT EXISTS playground_media (
             id SERIAL PRIMARY KEY,
             drive_file_id TEXT UNIQUE NOT NULL,

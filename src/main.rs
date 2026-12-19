@@ -7,6 +7,7 @@ mod grpc;
 mod inspect;
 mod logs;
 mod media;
+mod minio;
 mod news;
 mod pagination;
 mod playground;
@@ -57,6 +58,7 @@ pub struct AppState {
     pub google_oauth_client_id: Option<String>,
     pub local_auth_enabled: bool,
     pub drive_config: Option<media::DriveConfig>,
+    pub minio_config: Option<minio::MinioConfig>,
     pub drive_token_cache: Arc<RwLock<Option<media::CachedAccessToken>>>,
 }
 
@@ -195,6 +197,37 @@ async fn main() {
         _ => None,
     };
 
+    let minio_config = match (
+        non_empty_env("MINIO_ENDPOINT"),
+        non_empty_env("MINIO_ACCESS_KEY"),
+        non_empty_env("MINIO_SECRET_KEY"),
+    ) {
+        (Some(endpoint), Some(access_key), Some(secret_key)) => {
+            let bucket = non_empty_env("MINIO_BUCKET").unwrap_or_else(|| "idebox-media".to_string());
+            let region = non_empty_env("MINIO_REGION").unwrap_or_else(|| "us-east-1".to_string());
+            tracing::info!(
+                "Local MinIO media storage enabled (bucket: {}, max upload: {} MB)",
+                bucket,
+                max_upload_mb
+            );
+            Some(minio::MinioConfig {
+                endpoint,
+                access_key,
+                secret_key,
+                bucket,
+                region,
+                max_upload_bytes,
+            })
+        }
+        _ => None,
+    };
+
+    if let Some(minio_cfg) = minio_config.as_ref() {
+        if let Err(e) = minio::ensure_bucket(minio_cfg).await {
+            tracing::warn!("{e}");
+        }
+    }
+
     let admin_allowed_origins = parse_origin_list(
         "ADMIN_ALLOWED_ORIGINS",
         &["https://www.idebox.my.id", "https://idebox.my.id"],
@@ -234,6 +267,7 @@ async fn main() {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false),
         drive_config,
+        minio_config,
         drive_token_cache: Arc::new(RwLock::new(None)),
     };
 

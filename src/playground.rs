@@ -1203,12 +1203,12 @@ pub async fn upload_playground_media(
         ));
     };
 
-    let Some(cfg) = state.drive_config.as_ref() else {
+    if state.drive_config.is_none() && state.minio_config.is_none() {
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Penyimpanan Google Drive belum dikonfigurasi di server.",
+            "Penyimpanan media (Google Drive / MinIO) belum dikonfigurasi di server.",
         ));
-    };
+    }
 
     let ip = extract_client_ip(&headers);
     if let Err(msg) = check_rate_limit(
@@ -1297,21 +1297,30 @@ pub async fn upload_playground_media(
         .collect();
     let filename = format!("pg-u{}-{}-{}.{}", user.id, Utc::now().timestamp(), rand_code, ext);
     let size_bytes = bytes.len();
-    let target_folder = cfg
-        .playground_folder_id
-        .as_deref()
-        .or(cfg.folder_id.as_deref());
+    let target_folder = state.drive_config.as_ref().and_then(|cfg| {
+        cfg.playground_folder_id
+            .clone()
+            .or_else(|| cfg.folder_id.clone())
+    });
 
-    let drive_file_id = crate::media::upload_bytes_to_drive(
-        &state,
-        &filename,
-        mime_type,
-        bytes,
-        target_folder,
-        make_public,
-    )
-    .await
-    .map_err(|(code, msg)| err(code, &msg))?;
+    let drive_file_id = if let Some(minio) = state.minio_config.as_ref() {
+        let id = format!("pg{}{}", Utc::now().timestamp(), rand_code);
+        crate::minio::put_object(minio, &id, mime_type, bytes)
+            .await
+            .map_err(|(code, msg)| err(code, &msg))?;
+        id
+    } else {
+        crate::media::upload_bytes_to_drive(
+            &state,
+            &filename,
+            mime_type,
+            bytes,
+            target_folder.as_deref(),
+            make_public,
+        )
+        .await
+        .map_err(|(code, msg)| err(code, &msg))?
+    };
 
     if let Err(e) = sqlx::query(
         "INSERT INTO playground_media (drive_file_id, user_id, mime_type, size_bytes, visibility)
@@ -3539,12 +3548,12 @@ pub async fn upload_profile_avatar(
         return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
-    let Some(cfg) = state.drive_config.as_ref() else {
+    if state.drive_config.is_none() && state.minio_config.is_none() {
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Penyimpanan Google Drive belum dikonfigurasi di server.",
+            "Penyimpanan media (Google Drive / MinIO) belum dikonfigurasi di server.",
         ));
-    };
+    }
 
     let ip = extract_client_ip(&headers);
     if let Err(msg) = check_rate_limit(
@@ -3627,21 +3636,30 @@ pub async fn upload_profile_avatar(
         .collect();
     let filename = format!("pg-avatar-u{}-{}-{}.{}", user.id, Utc::now().timestamp(), rand_code, ext);
     let size_bytes = bytes.len();
-    let target_folder = cfg
-        .playground_folder_id
-        .as_deref()
-        .or(cfg.folder_id.as_deref());
+    let target_folder = state.drive_config.as_ref().and_then(|cfg| {
+        cfg.playground_folder_id
+            .clone()
+            .or_else(|| cfg.folder_id.clone())
+    });
 
-    let drive_file_id = crate::media::upload_bytes_to_drive(
-        &state,
-        &filename,
-        mime_type,
-        bytes,
-        target_folder,
-        true,
-    )
-    .await
-    .map_err(|(code, msg)| err(code, &msg))?;
+    let drive_file_id = if let Some(minio) = state.minio_config.as_ref() {
+        let id = format!("pga{}-{}", Utc::now().timestamp(), rand_code);
+        crate::minio::put_object(minio, &id, mime_type, bytes)
+            .await
+            .map_err(|(code, msg)| err(code, &msg))?;
+        id
+    } else {
+        crate::media::upload_bytes_to_drive(
+            &state,
+            &filename,
+            mime_type,
+            bytes,
+            target_folder.as_deref(),
+            true,
+        )
+        .await
+        .map_err(|(code, msg)| err(code, &msg))?
+    };
 
     if let Err(e) = sqlx::query(
         "INSERT INTO playground_media (drive_file_id, user_id, mime_type, size_bytes, attached_post_id, visibility)

@@ -148,6 +148,11 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 | `GDRIVE_PLAYGROUND_FOLDER_ID` | Tidak | - | ID folder Google Drive khusus upload foto Idebox Playground (fallback ke `GDRIVE_FOLDER_ID`) |
 | `GOOGLE_OAUTH_CLIENT_ID` | Tidak | `GDRIVE_CLIENT_ID` | Google Cloud OAuth 2.0 Web Client ID untuk verifikasi Google Sign-In Playground |
 | `LOCAL_AUTH_ENABLED` | Tidak | `false` | Aktifkan registrasi/login email+password lokal tanpa Google (`/v1/auth/local/*`). **Hanya untuk development**, jangan aktifkan di production |
+| `MINIO_ENDPOINT` | Tidak | - | Endpoint S3 MinIO lokal (misal `http://minio-local:9000`). Jika diisi bersama key/secret, upload media admin & Playground disimpan ke MinIO, bukan Google Drive. **Hanya untuk development** |
+| `MINIO_ACCESS_KEY` | Tidak | - | Access key MinIO lokal |
+| `MINIO_SECRET_KEY` | Tidak | - | Secret key MinIO lokal |
+| `MINIO_BUCKET` | Tidak | `idebox-media` | Nama bucket MinIO lokal (dibuat otomatis saat startup jika belum ada) |
+| `MINIO_REGION` | Tidak | `us-east-1` | Region signing S3 untuk MinIO lokal |
 | `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB) |
 
 ---

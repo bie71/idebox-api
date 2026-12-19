@@ -5,8 +5,10 @@ use axum::{
     response::Response,
     Json,
 };
+use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
@@ -198,6 +200,28 @@ fn map_drive_file(dto: DriveFileDto, base_url: &str) -> MediaItem {
     }
 }
 
+fn map_local_media_row(row: &sqlx::postgres::PgRow, base_url: &str) -> MediaItem {
+    let id: String = row.try_get("id").unwrap_or_default();
+    let name: String = row.try_get("name").unwrap_or_default();
+    let mime_type: String = row.try_get("mime_type").unwrap_or_default();
+    let size: i64 = row.try_get("size_bytes").unwrap_or(0);
+    let created_at: DateTime<Utc> = row.try_get("created_at").unwrap_or_else(|_| Utc::now());
+    let updated_at: DateTime<Utc> = row.try_get("updated_at").unwrap_or_else(|_| Utc::now());
+    let proxy_url = format!("{}/v1/media/{}", base_url.trim_end_matches('/'), id);
+    MediaItem {
+        id,
+        name,
+        is_image: mime_type.starts_with("image/"),
+        mime_type,
+        size: size.max(0) as u64,
+        created_time: Some(created_at.to_rfc3339()),
+        modified_time: Some(updated_at.to_rfc3339()),
+        web_view_link: None,
+        direct_url: proxy_url.clone(),
+        proxy_url,
+    }
+}
+
 pub(crate) async fn get_access_token(
     state: &AppState,
 ) -> Result<String, (StatusCode, Json<MediaError>)> {
@@ -276,17 +300,22 @@ pub async fn media_status(
         return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
+    let (configured, folder_id, max_upload_mb) = if let Some(minio) = state.minio_config.as_ref() {
+        (true, None, minio.max_upload_bytes / (1024 * 1024))
+    } else if let Some(drive) = state.drive_config.as_ref() {
+        (
+            true,
+            drive.folder_id.clone(),
+            drive.max_upload_bytes / (1024 * 1024),
+        )
+    } else {
+        (false, None, 25)
+    };
+
     Ok(Json(MediaStatusResponse {
-        configured: state.drive_config.is_some(),
-        folder_id: state
-            .drive_config
-            .as_ref()
-            .and_then(|c| c.folder_id.clone()),
-        max_upload_mb: state
-            .drive_config
-            .as_ref()
-            .map(|c| c.max_upload_bytes / (1024 * 1024))
-            .unwrap_or(25),
+        configured,
+        folder_id,
+        max_upload_mb,
     }))
 }
 
@@ -307,6 +336,62 @@ pub async fn list_media(
         50,
         100,
     );
+    if let Some(minio) = state.minio_config.as_ref() {
+        let cursor = query
+            .page_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i64>().ok());
+        let search = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let rows = sqlx::query(
+            "SELECT seq, id, name, mime_type, size_bytes, created_at, updated_at
+             FROM media_objects
+             WHERE ($1::text = '' OR name ILIKE '%' || $1 || '%')
+               AND ($2::bigint IS NULL OR seq < $2)
+             ORDER BY seq DESC
+             LIMIT $3",
+        )
+        .bind(&search)
+        .bind(cursor)
+        .bind(limit + 1)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| {
+            tracing::error!("list local media failed: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat daftar file lokal.")
+        })?;
+        let has_more = rows.len() as i64 > limit;
+        let page_rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+        let mut next_cursor: Option<String> = None;
+        let mut items = Vec::with_capacity(page_rows.len());
+        for row in &page_rows {
+            let seq: i64 = row.try_get("seq").unwrap_or(0);
+            next_cursor = Some(seq.to_string());
+            items.push(map_local_media_row(row, &state.public_base_url));
+        }
+        let next_cursor = if has_more { next_cursor } else { None };
+        let meta = crate::pagination::PageMeta::new(
+            items.len(),
+            limit,
+            has_more,
+            next_cursor.clone(),
+        );
+        return Ok(Json(ListMediaResponse {
+            configured: true,
+            max_upload_mb: minio.max_upload_bytes / (1024 * 1024),
+            meta,
+            items,
+            next_page_token: next_cursor,
+        }));
+    }
+
     let Some(cfg) = state.drive_config.as_ref() else {
         return Ok(Json(ListMediaResponse {
             configured: false,
@@ -406,14 +491,17 @@ pub async fn upload_media(
         return Err(err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
-    let Some(cfg) = state.drive_config.as_ref() else {
+    let drive_cfg = state.drive_config.as_ref();
+    let minio_cfg = state.minio_config.as_ref();
+    let Some(max_bytes) = minio_cfg
+        .map(|c| c.max_upload_bytes)
+        .or_else(|| drive_cfg.map(|c| c.max_upload_bytes))
+    else {
         return Err(err(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Google Drive belum dikonfigurasi di server.",
+            "Penyimpanan media (Google Drive / MinIO) belum dikonfigurasi di server.",
         ));
     };
-
-    let max_bytes = cfg.max_upload_bytes;
     let max_mb = max_bytes / (1024 * 1024);
 
     let mut temp_path: Option<std::path::PathBuf> = None;
@@ -509,6 +597,90 @@ pub async fn upload_media(
             .unwrap_or_else(|| format!("upload-{}", chrono::Utc::now().timestamp())),
     );
     let mime = content_type.unwrap_or_else(|| "application/octet-stream".to_string());
+
+    if let Some(minio) = minio_cfg {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                tracing::error!("local upload read failed: {e}");
+                return Err(err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Gagal membaca file sementara upload.",
+                ));
+            }
+        };
+        let _ = tokio::fs::remove_file(&path).await;
+        let object_id = format!(
+            "m{}{:x}",
+            Utc::now().timestamp_millis(),
+            rand::thread_rng().gen::<u64>()
+        );
+        if let Err((code, msg)) =
+            crate::minio::put_object(minio, &object_id, &mime, bytes).await
+        {
+            return Err(err(code, &msg));
+        }
+        if let Err(e) = sqlx::query(
+            "INSERT INTO media_objects (id, name, object_key, mime_type, size_bytes, is_public)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&object_id)
+        .bind(&final_name)
+        .bind(&object_id)
+        .bind(&mime)
+        .bind(total_bytes as i64)
+        .bind(make_public)
+        .execute(&state.db)
+        .await
+        {
+            tracing::error!("local media insert failed: {e}");
+            let _ = crate::minio::delete_object(minio, &object_id).await;
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal mencatat metadata file lokal.",
+            ));
+        }
+        let proxy_url = format!(
+            "{}/v1/media/{}",
+            state.public_base_url.trim_end_matches('/'),
+            object_id
+        );
+        let now = Utc::now().to_rfc3339();
+        let item = MediaItem {
+            id: object_id,
+            name: final_name,
+            is_image: mime.starts_with("image/"),
+            mime_type: mime,
+            size: total_bytes,
+            created_time: Some(now.clone()),
+            modified_time: Some(now),
+            web_view_link: None,
+            direct_url: proxy_url.clone(),
+            proxy_url,
+        };
+        let ip = extract_client_ip(&headers);
+        crate::logs::record_log(
+            &state.db,
+            "media.uploaded",
+            &admin_user,
+            &ip,
+            &format!(
+                "Upload '{}' ({}, {} bytes) ke MinIO lokal",
+                item.name, item.mime_type, item.size
+            ),
+        )
+        .await;
+        return Ok((StatusCode::CREATED, Json(item)));
+    }
+
+    let Some(cfg) = drive_cfg else {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Google Drive belum dikonfigurasi di server.",
+        ));
+    };
 
     let token = match get_access_token(&state).await {
         Ok(t) => t,
@@ -680,7 +852,59 @@ pub async fn update_media(
     };
 
     if !valid_drive_id(&file_id) {
-        return Err(err(StatusCode::BAD_REQUEST, "ID file Google Drive tidak valid."));
+        return Err(err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
+    }
+
+    if state.minio_config.is_some() {
+        if payload.name.is_none() && payload.description.is_none() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Minimal satu field (name atau description) harus diisi.",
+            ));
+        }
+        let new_name = payload
+            .name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_filename(&s));
+        let row = if let Some(name) = new_name {
+            sqlx::query(
+                "UPDATE media_objects
+                 SET name = $2, updated_at = NOW()
+                 WHERE id = $1
+                 RETURNING id, name, mime_type, size_bytes, created_at, updated_at",
+            )
+            .bind(&file_id)
+            .bind(&name)
+            .fetch_optional(&state.db)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT id, name, mime_type, size_bytes, created_at, updated_at
+                 FROM media_objects WHERE id = $1",
+            )
+            .bind(&file_id)
+            .fetch_optional(&state.db)
+            .await
+        }
+        .map_err(|e| {
+            tracing::error!("update local media failed: {e}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memperbarui file lokal.")
+        })?;
+        let Some(row) = row else {
+            return Err(err(StatusCode::NOT_FOUND, "File tidak ditemukan."));
+        };
+        let item = map_local_media_row(&row, &state.public_base_url);
+        let ip = extract_client_ip(&headers);
+        crate::logs::record_log(
+            &state.db,
+            "media.updated",
+            &admin_user,
+            &ip,
+            &format!("Rename/update file lokal {} -> '{}'", item.id, item.name),
+        )
+        .await;
+        return Ok(Json(item));
     }
 
     let mut patch_body = serde_json::Map::new();
@@ -765,7 +989,27 @@ pub async fn delete_media(
     };
 
     if !valid_drive_id(&file_id) {
-        return Err(err(StatusCode::BAD_REQUEST, "ID file Google Drive tidak valid."));
+        return Err(err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
+    }
+
+    if let Some(minio) = state.minio_config.as_ref() {
+        let _ = sqlx::query("DELETE FROM media_objects WHERE id = $1")
+            .bind(&file_id)
+            .execute(&state.db)
+            .await;
+        if let Err(e) = crate::minio::delete_object(minio, &file_id).await {
+            tracing::warn!("local media delete failed for {file_id}: {e}");
+        }
+        let ip = extract_client_ip(&headers);
+        crate::logs::record_log(
+            &state.db,
+            "media.deleted",
+            &admin_user,
+            &ip,
+            &format!("Menghapus file lokal ID: {file_id}"),
+        )
+        .await;
+        return Ok(StatusCode::NO_CONTENT);
     }
 
     let token = get_access_token(&state).await?;
@@ -837,6 +1081,10 @@ pub(crate) async fn stream_drive_file_response(
 ) -> Result<Response, StatusCode> {
     if !valid_drive_id(file_id) {
         return Err(StatusCode::BAD_REQUEST);
+    }
+
+    if let Some(minio) = state.minio_config.as_ref() {
+        return crate::minio::stream_object_response(minio, file_id, cache_control).await;
     }
 
     let Some(cfg) = state.drive_config.as_ref() else {
@@ -1042,6 +1290,9 @@ pub(crate) async fn sync_drive_anyone_permission(
     file_id: &str,
     make_public: bool,
 ) {
+    if state.minio_config.is_some() {
+        return;
+    }
     if !valid_drive_id(file_id) {
         return;
     }
@@ -1070,6 +1321,12 @@ pub(crate) async fn sync_drive_anyone_permission(
 
 pub(crate) async fn delete_drive_file_best_effort(state: &AppState, file_id: &str) {
     if !valid_drive_id(file_id) {
+        return;
+    }
+    if let Some(minio) = state.minio_config.as_ref() {
+        if let Err(e) = crate::minio::delete_object(minio, file_id).await {
+            tracing::warn!("best-effort minio delete failed for {file_id}: {e}");
+        }
         return;
     }
     let Ok(token) = get_access_token(state).await else {
