@@ -147,6 +147,7 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 | `GDRIVE_FOLDER_ID` | Tidak | - | ID folder Google Drive tujuan penyimpanan file upload media admin (opsional) |
 | `GDRIVE_PLAYGROUND_FOLDER_ID` | Tidak | - | ID folder Google Drive khusus upload foto Idebox Playground (fallback ke `GDRIVE_FOLDER_ID`) |
 | `GOOGLE_OAUTH_CLIENT_ID` | Tidak | `GDRIVE_CLIENT_ID` | Google Cloud OAuth 2.0 Web Client ID untuk verifikasi Google Sign-In Playground |
+| `LOCAL_AUTH_ENABLED` | Tidak | `false` | Aktifkan registrasi/login email+password lokal tanpa Google (`/v1/auth/local/*`). **Hanya untuk development**, jangan aktifkan di production |
 | `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB) |
 
 ---

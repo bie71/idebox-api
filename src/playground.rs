@@ -1,3 +1,7 @@
+use argon2::{
+    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
 use axum::{
     extract::{Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -84,11 +88,25 @@ pub struct ApiError {
 pub struct GoogleAuthConfigResponse {
     pub configured: bool,
     pub client_id: Option<String>,
+    pub local_enabled: bool,
 }
 
 #[derive(Deserialize)]
 pub struct GoogleAuthRequest {
     pub id_token: String,
+}
+
+#[derive(Deserialize)]
+pub struct LocalRegisterRequest {
+    pub name: String,
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct LocalLoginRequest {
+    pub email: String,
+    pub password: String,
 }
 
 #[derive(Serialize)]
@@ -716,7 +734,239 @@ pub async fn google_auth_config(State(state): State<AppState>) -> Json<GoogleAut
     Json(GoogleAuthConfigResponse {
         configured: state.google_oauth_client_id.is_some(),
         client_id: state.google_oauth_client_id.clone(),
+        local_enabled: state.local_auth_enabled,
     })
+}
+
+fn ensure_local_auth_enabled(state: &AppState) -> Result<(), (StatusCode, Json<ApiError>)> {
+    if state.local_auth_enabled {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "Login lokal dinonaktifkan. Aktifkan LOCAL_AUTH_ENABLED=true hanya untuk lingkungan lokal.",
+        ))
+    }
+}
+
+fn normalize_local_email(raw: &str) -> Result<String, (StatusCode, Json<ApiError>)> {
+    let email = raw.trim().to_lowercase();
+    if email.len() < 5 || email.len() > 254 || !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
+        return Err(err(StatusCode::BAD_REQUEST, "Email tidak valid."));
+    }
+    Ok(email)
+}
+
+async fn create_playground_session(
+    state: &AppState,
+    user_id: i32,
+) -> Result<(String, DateTime<Utc>), (StatusCode, Json<ApiError>)> {
+    let token = gen_session_token();
+    let now = Utc::now();
+    let expires_at = now + ChronoDuration::days(SESSION_TTL_DAYS);
+
+    sqlx::query(
+        "INSERT INTO playground_sessions (token, user_id, expires_at, created_at)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&token)
+    .bind(user_id)
+    .bind(expires_at)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal membuat sesi login."))?;
+
+    Ok((token, expires_at))
+}
+
+fn user_info_from_row(
+    row: &sqlx::postgres::PgRow,
+    fallback_email: &str,
+    fallback_name: &str,
+    fallback_created_at: DateTime<Utc>,
+) -> PlaygroundUserInfo {
+    let created_at: DateTime<Utc> = row
+        .try_get("created_at")
+        .unwrap_or(fallback_created_at);
+    PlaygroundUserInfo {
+        id: row.try_get("id").unwrap_or(0),
+        email: row.try_get("email").unwrap_or_else(|_| fallback_email.to_string()),
+        email_visibility: row
+            .try_get("email_visibility")
+            .unwrap_or_else(|_| "private".to_string()),
+        name: row.try_get("name").unwrap_or_else(|_| fallback_name.to_string()),
+        avatar_url: row.try_get("avatar_url").unwrap_or_default(),
+        status: row
+            .try_get("status")
+            .unwrap_or_else(|_| "active".to_string()),
+        created_at: created_at.to_rfc3339(),
+    }
+}
+
+pub async fn local_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<LocalRegisterRequest>,
+) -> Result<Json<GoogleAuthResponse>, (StatusCode, Json<ApiError>)> {
+    ensure_local_auth_enabled(&state)?;
+    let ip = extract_client_ip(&headers);
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("local-register:ip:{ip}"),
+        Duration::from_secs(900),
+        10,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let email = normalize_local_email(&payload.email)?;
+    let name = normalize_display_name(&payload.name)
+        .map_err(|m| err(StatusCode::BAD_REQUEST, m))?;
+    let password = payload.password.as_str();
+    if password.chars().count() < 6 || password.chars().count() > 128 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Password harus 6 sampai 128 karakter.",
+        ));
+    }
+
+    let salt = SaltString::generate(&mut OsRng);
+    let password_hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memproses password."))?
+        .to_string();
+
+    let local_sub = format!("local:{email}");
+    let row = sqlx::query(
+        "INSERT INTO playground_users (google_sub, email, name, password_hash, last_login_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT DO NOTHING
+         RETURNING id, email, email_visibility, name, avatar_url, status, created_at",
+    )
+    .bind(&local_sub)
+    .bind(&email)
+    .bind(&name)
+    .bind(&password_hash)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("local register failed: {e}");
+        err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mendaftarkan akun lokal.")
+    })?;
+
+    let Some(row) = row else {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Email sudah terdaftar. Silakan gunakan email lain atau login.",
+        ));
+    };
+
+    let user_id: i32 = row.try_get("id").unwrap_or(0);
+    let (token, expires_at) = create_playground_session(&state, user_id).await?;
+    let user = user_info_from_row(&row, &email, &name, Utc::now());
+
+    crate::logs::record_log(
+        &state.db,
+        "playground.auth.register",
+        &user.email,
+        &ip,
+        "Registrasi akun Playground lokal",
+    )
+    .await;
+
+    Ok(Json(GoogleAuthResponse {
+        ok: true,
+        token,
+        expires_at: expires_at.to_rfc3339(),
+        user,
+    }))
+}
+
+pub async fn local_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<LocalLoginRequest>,
+) -> Result<Json<GoogleAuthResponse>, (StatusCode, Json<ApiError>)> {
+    ensure_local_auth_enabled(&state)?;
+    let ip = extract_client_ip(&headers);
+    if let Err(msg) = check_rate_limit(
+        &state.playground_rate_limiter,
+        &format!("local-login:ip:{ip}"),
+        Duration::from_secs(900),
+        25,
+        None,
+    )
+    .await
+    {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, msg));
+    }
+
+    let email = normalize_local_email(&payload.email)?;
+    let row = sqlx::query(
+        "SELECT id, email, email_visibility, name, avatar_url, status, created_at, password_hash
+         FROM playground_users
+         WHERE email = $1",
+    )
+    .bind(&email)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memverifikasi akun."))?;
+
+    let Some(row) = row else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Email atau password salah."));
+    };
+    let password_hash: String = row.try_get("password_hash").unwrap_or_default();
+    if password_hash.is_empty() {
+        return Err(err(
+            StatusCode::UNAUTHORIZED,
+            "Akun ini tidak memiliki password lokal. Gunakan login Google.",
+        ));
+    }
+
+    let parsed_hash = PasswordHash::new(&password_hash)
+        .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Hash password tidak valid."))?;
+    if Argon2::default()
+        .verify_password(payload.password.as_bytes(), &parsed_hash)
+        .is_err()
+    {
+        return Err(err(StatusCode::UNAUTHORIZED, "Email atau password salah."));
+    }
+
+    let status: String = row.try_get("status").unwrap_or_else(|_| "active".to_string());
+    if status != "active" {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "Akun Anda telah dinonaktifkan oleh administrator.",
+        ));
+    }
+
+    let user_id: i32 = row.try_get("id").unwrap_or(0);
+    let _ = sqlx::query("UPDATE playground_users SET last_login_at = NOW() WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.db)
+        .await;
+    let (token, expires_at) = create_playground_session(&state, user_id).await?;
+    let user = user_info_from_row(&row, &email, "Local User", Utc::now());
+
+    crate::logs::record_log(
+        &state.db,
+        "playground.auth.login",
+        &user.email,
+        &ip,
+        "Login Playground lokal",
+    )
+    .await;
+
+    Ok(Json(GoogleAuthResponse {
+        ok: true,
+        token,
+        expires_at: expires_at.to_rfc3339(),
+        user,
+    }))
 }
 
 pub async fn google_login(

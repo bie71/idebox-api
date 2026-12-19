@@ -55,6 +55,7 @@ pub struct AppState {
     pub admin_token: Option<String>,
     pub admin_allowed_origins: Vec<String>,
     pub google_oauth_client_id: Option<String>,
+    pub local_auth_enabled: bool,
     pub drive_config: Option<media::DriveConfig>,
     pub drive_token_cache: Arc<RwLock<Option<media::CachedAccessToken>>>,
 }
@@ -229,6 +230,9 @@ async fn main() {
         admin_allowed_origins,
         google_oauth_client_id: non_empty_env("GOOGLE_OAUTH_CLIENT_ID")
             .or_else(|| non_empty_env("GDRIVE_CLIENT_ID")),
+        local_auth_enabled: non_empty_env("LOCAL_AUTH_ENABLED")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false),
         drive_config,
         drive_token_cache: Arc::new(RwLock::new(None)),
     };
@@ -248,6 +252,12 @@ async fn main() {
     let upload_router = Router::new()
         .route("/v1/media/upload", post(media::upload_media))
         .layer(DefaultBodyLimit::max(max_upload_bytes + 4 * 1024 * 1024));
+
+    if state.local_auth_enabled {
+        tracing::warn!(
+            "LOCAL_AUTH_ENABLED aktif: registrasi/login email+password tanpa Google tersedia. Jangan aktifkan di production."
+        );
+    }
 
     let playground_upload_router = Router::new()
         .route(
@@ -325,6 +335,8 @@ async fn main() {
         .route("/v1/auth/google/config", get(playground::google_auth_config))
         .route("/v1/auth/google", post(playground::google_login))
         .route("/v1/auth/google/logout", post(playground::google_logout))
+        .route("/v1/auth/local/register", post(playground::local_register))
+        .route("/v1/auth/local/login", post(playground::local_login))
         .route("/v1/playground/profile", patch(playground::update_profile))
         .route("/v1/playground/account", delete(playground::close_account))
         .route(
