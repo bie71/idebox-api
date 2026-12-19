@@ -52,7 +52,7 @@ struct DriveFileMetaCheck {
 pub(crate) async fn get_access_token(
     state: &AppState,
 ) -> Result<String, (StatusCode, Json<ApiError>)> {
-    let Some(cfg) = state.drive_config.as_ref() else {
+    let Some(cfg) = state.media_config.read().await.storage.drive.clone() else {
         return Err(api_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "Google Drive belum dikonfigurasi di server (set GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN).",
@@ -125,7 +125,7 @@ pub(crate) async fn stream_drive_file_response(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let Some(cfg) = state.drive_config.as_ref() else {
+    let Some(cfg) = state.media_config.read().await.storage.drive.clone() else {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
 

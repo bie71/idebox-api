@@ -1,6 +1,6 @@
 use axum::{
     extract::{Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::Response,
     Json,
 };
@@ -18,15 +18,42 @@ use crate::{
 
 mod drive;
 pub(crate) mod minio;
+pub(crate) mod settings;
 
 pub use drive::{CachedAccessToken, DriveConfig};
+use settings::{MediaConfigPayload, RuntimeMediaConfig};
+
+#[derive(Serialize)]
+pub struct MinioStatusResponse {
+    pub configured: bool,
+    pub endpoint: Option<String>,
+    pub bucket: Option<String>,
+    pub region: Option<String>,
+    pub access_key_set: bool,
+    pub secret_key_set: bool,
+}
+
+#[derive(Serialize)]
+pub struct DriveStatusResponse {
+    pub configured: bool,
+    pub client_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub playground_folder_id: Option<String>,
+    pub client_secret_set: bool,
+    pub refresh_token_set: bool,
+}
 
 #[derive(Serialize)]
 pub struct MediaStatusResponse {
     pub configured: bool,
     pub storage: Option<&'static str>,
+    pub source: &'static str,
     pub folder_id: Option<String>,
     pub max_upload_mb: usize,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<String>,
+    pub minio: MinioStatusResponse,
+    pub google_drive: DriveStatusResponse,
 }
 
 #[derive(Serialize)]
@@ -91,13 +118,66 @@ struct DriveListDto {
     next_page_token: Option<String>,
 }
 
-fn storage_backend(state: &AppState) -> Option<&'static str> {
-    if state.minio_config.is_some() {
-        Some("minio")
-    } else if state.drive_config.is_some() {
-        Some("google_drive")
-    } else {
-        None
+fn build_media_status(state: &AppState, runtime: &RuntimeMediaConfig) -> MediaStatusResponse {
+    let max_upload_mb = runtime
+        .storage
+        .minio
+        .as_ref()
+        .map(|c| c.max_upload_bytes)
+        .or_else(|| runtime.storage.drive.as_ref().map(|c| c.max_upload_bytes))
+        .unwrap_or(state.max_upload_bytes)
+        / (1024 * 1024);
+    let folder_id = runtime.storage.drive.as_ref().and_then(|cfg| cfg.folder_id.clone());
+    let minio = runtime
+        .storage
+        .minio
+        .as_ref()
+        .map(|cfg| MinioStatusResponse {
+            configured: true,
+            endpoint: Some(cfg.endpoint.clone()),
+            bucket: Some(cfg.bucket.clone()),
+            region: Some(cfg.region.clone()),
+            access_key_set: !cfg.access_key.is_empty(),
+            secret_key_set: !cfg.secret_key.is_empty(),
+        })
+        .unwrap_or(MinioStatusResponse {
+            configured: false,
+            endpoint: None,
+            bucket: None,
+            region: None,
+            access_key_set: false,
+            secret_key_set: false,
+        });
+    let google_drive = runtime
+        .storage
+        .drive
+        .as_ref()
+        .map(|cfg| DriveStatusResponse {
+            configured: true,
+            client_id: Some(cfg.client_id.clone()),
+            folder_id: cfg.folder_id.clone(),
+            playground_folder_id: cfg.playground_folder_id.clone(),
+            client_secret_set: !cfg.client_secret.is_empty(),
+            refresh_token_set: !cfg.refresh_token.is_empty(),
+        })
+        .unwrap_or(DriveStatusResponse {
+            configured: false,
+            client_id: None,
+            folder_id: None,
+            playground_folder_id: None,
+            client_secret_set: false,
+            refresh_token_set: false,
+        });
+    MediaStatusResponse {
+        configured: runtime.active_backend().is_some(),
+        storage: runtime.active_backend(),
+        source: runtime.source,
+        folder_id,
+        max_upload_mb,
+        updated_by: runtime.updated_by.clone(),
+        updated_at: runtime.updated_at.clone(),
+        minio,
+        google_drive,
     }
 }
 
@@ -176,32 +256,38 @@ fn map_local_media_row(row: &sqlx::postgres::PgRow, base_url: &str) -> MediaItem
 pub async fn media_status(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<MediaStatusResponse>, (StatusCode, Json<ApiError>)> {
+) -> Result<NoStoreJson<MediaStatusResponse>, (StatusCode, Json<ApiError>)> {
     if crate::auth::verify_admin_request(&state, &headers)
         .await
         .is_none()
     {
         return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
+    let runtime = state.media_config.read().await.clone();
+    Ok(no_store_json(build_media_status(&state, &runtime)))
+}
 
-    let (configured, folder_id, max_upload_mb) = if let Some(minio) = state.minio_config.as_ref() {
-        (true, None, minio.max_upload_bytes / (1024 * 1024))
-    } else if let Some(drive) = state.drive_config.as_ref() {
-        (
-            true,
-            drive.folder_id.clone(),
-            drive.max_upload_bytes / (1024 * 1024),
-        )
-    } else {
-        (false, None, 25)
-    };
+pub async fn save_media_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<MediaConfigPayload>,
+) -> Result<NoStoreJson<MediaStatusResponse>, (StatusCode, Json<ApiError>)> {
+    let runtime = settings::save_config(&state, &headers, payload).await?;
+    Ok(no_store_json(build_media_status(&state, &runtime)))
+}
 
-    Ok(Json(MediaStatusResponse {
-        configured,
-        storage: storage_backend(&state),
-        folder_id,
-        max_upload_mb,
-    }))
+pub async fn reset_media_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<NoStoreJson<MediaStatusResponse>, (StatusCode, Json<ApiError>)> {
+    let runtime = settings::reset_config(&state, &headers).await?;
+    Ok(no_store_json(build_media_status(&state, &runtime)))
+}
+
+type NoStoreJson<T> = ([(header::HeaderName, &'static str); 1], Json<T>);
+
+fn no_store_json<T>(body: T) -> NoStoreJson<T> {
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 pub async fn list_media(
@@ -221,7 +307,8 @@ pub async fn list_media(
         50,
         100,
     );
-    if let Some(minio) = state.minio_config.as_ref() {
+    let runtime = state.media_config.read().await.clone();
+    if let Some(minio) = runtime.storage.minio.as_ref() {
         let cursor = query
             .page_token
             .as_deref()
@@ -278,11 +365,11 @@ pub async fn list_media(
         }));
     }
 
-    let Some(cfg) = state.drive_config.as_ref() else {
+    let Some(cfg) = runtime.storage.drive.as_ref() else {
         return Ok(Json(ListMediaResponse {
             configured: false,
             storage: None,
-            max_upload_mb: 25,
+            max_upload_mb: state.max_upload_bytes / (1024 * 1024),
             meta: crate::pagination::PageMeta::new(0, limit, false, None),
             items: vec![],
             next_page_token: None,
@@ -379,8 +466,9 @@ pub async fn upload_media(
         return Err(api_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
-    let drive_cfg = state.drive_config.as_ref();
-    let minio_cfg = state.minio_config.as_ref();
+    let runtime = state.media_config.read().await.clone();
+    let drive_cfg = runtime.storage.drive.as_ref();
+    let minio_cfg = runtime.storage.minio.as_ref();
     let Some(max_bytes) = minio_cfg
         .map(|c| c.max_upload_bytes)
         .or_else(|| drive_cfg.map(|c| c.max_upload_bytes))
@@ -729,7 +817,7 @@ pub async fn update_media(
         return Err(api_err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
     }
 
-    if state.minio_config.is_some() {
+    if state.media_config.read().await.storage.minio.is_some() {
         if payload.name.is_none() && payload.description.is_none() {
             return Err(api_err(
                 StatusCode::BAD_REQUEST,
@@ -866,7 +954,8 @@ pub async fn delete_media(
         return Err(api_err(StatusCode::BAD_REQUEST, "ID file media tidak valid."));
     }
 
-    if let Some(minio) = state.minio_config.as_ref() {
+    let runtime = state.media_config.read().await.clone();
+    if let Some(minio) = runtime.storage.minio.as_ref() {
         let _ = sqlx::query("DELETE FROM media_objects WHERE id = $1")
             .bind(&file_id)
             .execute(&state.db)
@@ -959,7 +1048,8 @@ pub(crate) async fn stream_file_response(
     if !valid_media_id(file_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if let Some(minio) = state.minio_config.as_ref() {
+    let runtime = state.media_config.read().await.clone();
+    if let Some(minio) = runtime.storage.minio.as_ref() {
         return minio::stream_object_response(minio, file_id, cache_control).await;
     }
     drive::stream_drive_file_response(state, file_id, cache_control).await
@@ -975,7 +1065,8 @@ pub(crate) async fn upload_object(
     make_public: bool,
     key_prefix: &str,
 ) -> Result<String, (StatusCode, String)> {
-    if let Some(minio) = state.minio_config.as_ref() {
+    let runtime = state.media_config.read().await.clone();
+    if let Some(minio) = runtime.storage.minio.as_ref() {
         let key = format!("{key_prefix}{}", random_id(20));
         minio::put_object(minio, &key, mime, bytes).await?;
         Ok(key)
@@ -986,7 +1077,7 @@ pub(crate) async fn upload_object(
 
 /// Sync public visibility; MinIO serves through authenticated proxy so no-op.
 pub(crate) async fn sync_public_access(state: &AppState, file_id: &str, make_public: bool) {
-    if state.minio_config.is_some() {
+    if state.media_config.read().await.storage.minio.is_some() {
         return;
     }
     drive::sync_drive_anyone_permission(state, file_id, make_public).await;
@@ -994,7 +1085,8 @@ pub(crate) async fn sync_public_access(state: &AppState, file_id: &str, make_pub
 
 /// Best-effort storage delete across MinIO or Google Drive.
 pub(crate) async fn delete_object_best_effort(state: &AppState, file_id: &str) {
-    if let Some(minio) = state.minio_config.as_ref() {
+    let runtime = state.media_config.read().await.clone();
+    if let Some(minio) = runtime.storage.minio.as_ref() {
         if let Err(e) = minio::delete_object(minio, file_id).await {
             tracing::warn!("best-effort minio delete failed for {file_id}: {e}");
         }

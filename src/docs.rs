@@ -963,14 +963,19 @@ File aset lokal bawaan (`public/img/*`) tetap dipertahankan apa adanya. Fitur in
 | **MinIO / S3-compatible** | `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` terisi | Bucket dibuat otomatis saat startup; kredensial MinIO tidak pernah dikirim ke browser |
 
 - Jika **keduanya** dikonfigurasi, **MinIO diprioritaskan** untuk upload, daftar file, dan streaming media. Jika env MinIO hanya terisi sebagian, startup mencatat warning dan MinIO dinonaktifkan.
-- `GET /v1/media/status` mengembalikan field `storage` (`google_drive`, `minio`, atau `null`) selain `configured`, `folder_id`, dan `max_upload_mb`.
+- `GET /v1/media/status` mengembalikan detail konfigurasi aktif: `configured`, `storage` (`google_drive`, `minio`, atau `null`), `source` (`env`/`dashboard`/`none`), `folder_id`, `max_upload_mb`, `updated_by`, `updated_at`, status MinIO (endpoint/bucket/region/flag kredensial), dan status Google Drive (client_id/folder/flag secret). Secret tidak pernah dikembalikan.
+- Konfigurasi juga dapat diubah dari Dashboard Admin tab **Media Storage** lewat `PUT /v1/media/config` (langsung aktif tanpa restart) atau dikembalikan ke env lewat `DELETE /v1/media/config`. Config dashboard disimpan terenkripsi AES-256-GCM di tabel `media_config`; kunci diturunkan dari env `MEDIA_CONFIG_KEY` (fallback `ADMIN_TOKEN`).
+- **Keamanan config dashboard:** hanya role admin; endpoint status/config `Cache-Control: no-store`; secret write-only dan tidak pernah tampil di API/log; `MINIO_ENDPOINT` divalidasi (`http`/`https`, tanpa kredensial/query/fragment, menolak link-local/metadata IP); nama bucket, region, dan folder ID divalidasi; perubahan dicatat di activity log.
+- `MAX_UPLOAD_MB` tetap env-only dan butuh restart.
 - Backend berlaku global. Saat pindah backend, file lama di backend sebelumnya tidak otomatis muncul di daftar dan URL `/v1/media/{id}` lama tidak dilayani. Upload ulang file yang masih dipakai dan perbarui URL di konten. Metadata MinIO ada di tabel PostgreSQL `media_objects`, sedangkan file fisik ada di bucket MinIO—backup keduanya bersamaan.
 
 ### Endpoint REST API (`api.idebox.my.id`)
 
 | Method | Endpoint | Akses | Fungsi |
 |---|---|---|---|
-| `GET` | `/v1/media/status` | Admin | Cek status storage aktif, backend (`storage`), & batas ukuran upload |
+| `GET` | `/v1/media/status` | Admin | Status detail storage aktif, backend (`storage`), sumber (`source`), kredensial (tanpa secret), & batas upload |
+| `PUT` | `/v1/media/config` | Admin | Simpan konfigurasi MinIO/Google Drive dari dashboard (terenkripsi di PostgreSQL, langsung aktif) |
+| `DELETE` | `/v1/media/config` | Admin | Reset konfigurasi media ke env |
 | `GET` | `/v1/media?q=...&limit=50&page_token=...` | Admin | Daftar file dari backend aktif (folder Drive atau `media_objects`) + pencarian & pagination |
 | `POST` | `/v1/media/upload` | Admin | Upload file umum (`multipart/form-data`: `file`, `name`, `public`; streaming ke disk lalu streaming ke Drive/MinIO) |
 | `GET` | `/v1/media/{id}` | Publik | Proxy stream file dengan `Content-Type` asli & `Cache-Control: 1 hari` (bebas CORS/hotlink) |
@@ -1076,7 +1081,8 @@ systemctl restart idebox-api
 ```
 
 ### Cara Pakai di Dashboard (`/_manage-data`)
-- Buka tab **Media** untuk mengunggah file umum, mencari, *rename*, menyalin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau menghapus file. Label backend (Google Drive / MinIO) mengikuti `storage` dari `/v1/media/status`.
+- Buka tab **Media Storage** untuk melihat status konfigurasi aktif (backend, sumber env/dashboard, endpoint/bucket/folder, status kredensial tanpa secret), mengubah konfigurasi MinIO/Google Drive lewat form (langsung aktif tanpa restart), atau **Reset ke ENV**. Perubahan backend tidak memindahkan file lama—upload ulang dan perbarui URL.
+- Di tab yang sama, unggah file umum, cari, *rename*, salin URL proxy (`https://api.idebox.my.id/v1/media/<id>`), atau hapus file. Label backend mengikuti `storage` dari `/v1/media/status`.
 - Gunakan tombol **Upload** langsung di sebelah field **Gambar Hero**, **Gambar Proyek**, **Gambar Blog**, atau **Favicon URL** (di tab **Kontak, Menu & Footer**), lalu klik **Simpan Perubahan**."#,
         },
         SeedDoc {

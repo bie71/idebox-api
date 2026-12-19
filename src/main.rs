@@ -65,13 +65,14 @@ async fn main() {
         }
     });
 
-    if let Some(minio_cfg) = config.minio_config.as_ref() {
-        if let Err(e) = media::minio::ensure_bucket(minio_cfg).await {
+    let port = config.port;
+    let state = AppState::from_config(db, config);
+    media::settings::init_runtime(&state).await;
+    let active_minio = state.media_config.read().await.storage.minio.clone();
+    if let Some(minio_cfg) = active_minio {
+        if let Err(e) = media::minio::ensure_bucket(&minio_cfg).await {
             tracing::warn!("{e}");
         }
     }
-
-    let port = config.port;
-    let state = AppState::from_config(db, config);
     routes::serve(state, port).await;
 }

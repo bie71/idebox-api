@@ -81,7 +81,9 @@ Captures incoming requests (max 64 KB body, retains latest 100 requests per bin)
 
 ### 10. Media Storage & CRUD (Google Drive / MinIO)
 Backend storage dipilih otomatis: **MinIO** jika `MINIO_ENDPOINT` + `MINIO_ACCESS_KEY` + `MINIO_SECRET_KEY` terisi; jika tidak, **Google Drive** dipakai saat kredensial `GDRIVE_*` lengkap. Jika keduanya aktif, MinIO diprioritaskan.
-- `GET /v1/media/status` — Mengecek apakah storage aktif, backend yang dipakai (`storage`: `google_drive` | `minio`), folder Drive (jika ada), & batas ukuran upload (admin).
+- `GET /v1/media/status` — Status detail storage aktif (admin): `configured`, `storage` (`google_drive` | `minio` | `null`), `source` (`env` | `dashboard` | `none`), `folder_id`, `max_upload_mb`, `updated_by`, `updated_at`, status non-rahasia MinIO (endpoint/bucket/region/flag kredensial) & Google Drive (client_id/folder/flag secret). Secret tidak pernah dikembalikan.
+- `PUT /v1/media/config` — Simpan konfigurasi media dari Dashboard Admin ke PostgreSQL (terenkripsi AES-256-GCM) dan langsung aktif tanpa restart. Body berisi `minio` & `google_drive` (`enabled` + field non-rahasia; field secret kosong mempertahankan nilai tersimpan). Hanya admin.
+- `DELETE /v1/media/config` — Hapus override dashboard dan kembali memakai konfigurasi env (`source: "env"`). Hanya admin.
 - `GET /v1/media?q=...&limit=50&page_token=...` — Menampilkan daftar file dari backend aktif (folder `GDRIVE_FOLDER_ID` untuk Drive, tabel `media_objects` untuk MinIO) dengan pencarian nama & pagination (admin).
 - `POST /v1/media/upload` — Upload file umum (`multipart/form-data`: `file`, `name`, `public`, batas configurable lewat `MAX_UPLOAD_MB` sampai 1024 MB / 1 GB; streaming ke disk lalu streaming ke Drive/MinIO) dan mengembalikan `proxy_url`, `direct_url`, dan `web_view_link` (khusus Drive) (admin).
 - `GET /v1/media/{id}` — Proxy publik untuk menyajikan file dari backend aktif dengan `Content-Type` asli dan `Cache-Control: public, max-age=86400` (ideal untuk gambar, favicon, dan icon).
@@ -141,7 +143,8 @@ Backend storage dipilih otomatis: **MinIO** jika `MINIO_ENDPOINT` + `MINIO_ACCES
 | `TELEGRAM_CHAT_ID` | Tidak | - | Chat ID / User ID tujuan notifikasi Telegram |
 | `ADMIN_USERNAME` | Tidak | - | Username akun admin awal yang otomatis di-seed ke tabel `admin_users` saat startup |
 | `ADMIN_PASSWORD` | Tidak | - | Password akun admin awal (otomatis di-hash Argon2id ke PostgreSQL saat startup) |
-| `ADMIN_TOKEN` | Tidak | - | Bearer token statis opsional (fallback) untuk akses `GET /v1/contact/messages` |
+| `ADMIN_TOKEN` | Tidak | - | Bearer token statis opsional (fallback) untuk akses admin/API; juga fallback kunci enkripsi config media jika `MEDIA_CONFIG_KEY` kosong |
+| `MEDIA_CONFIG_KEY` | Tidak | fallback `ADMIN_TOKEN` | Kunci untuk menurunkan kunci enkripsi AES-256-GCM konfigurasi media yang disimpan dari Dashboard Admin. Disarankan di production; jangan dirotasi sembarangan karena config dashboard lama tidak bisa didekripsi (reset lewat dashboard untuk menimpa) |
 | `GDRIVE_CLIENT_ID` | Tidak | - | Google Cloud OAuth 2.0 Client ID untuk media storage Google Drive (fallback jika MinIO tidak aktif) |
 | `GDRIVE_CLIENT_SECRET` | Tidak | - | Google Cloud OAuth 2.0 Client Secret |
 | `GDRIVE_REFRESH_TOKEN` | Tidak | - | OAuth 2.0 Refresh Token akun Google Drive tujuan |
@@ -154,7 +157,7 @@ Backend storage dipilih otomatis: **MinIO** jika `MINIO_ENDPOINT` + `MINIO_ACCES
 | `MINIO_SECRET_KEY` | Tidak | - | Secret key MinIO |
 | `MINIO_BUCKET` | Tidak | `idebox-media` | Nama bucket MinIO (dibuat otomatis saat startup jika belum ada) |
 | `MINIO_REGION` | Tidak | `us-east-1` | Region signing SigV4 untuk MinIO / S3-compatible |
-| `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB) |
+| `MAX_UPLOAD_MB` | Tidak | `25` | Batas maksimal ukuran file upload dalam MB (`1` s/d `1024` = 1 GB); env-only, butuh restart |
 
 ---
 
@@ -168,6 +171,16 @@ Backend storage dipilih otomatis: **MinIO** jika `MINIO_ENDPOINT` + `MINIO_ACCES
 | **MinIO / S3-compatible** | `MINIO_ENDPOINT` + `MINIO_ACCESS_KEY` + `MINIO_SECRET_KEY` terisi | Self-hosted, cocok untuk production tanpa ketergantungan kuota Google, bisa di jaringan internal Podman | Upload admin di-stream ke MinIO (hemat RAM); bucket dibuat otomatis saat startup; file selalu disajikan lewat proxy API |
 
 **Aturan prioritas:** jika ketiga env wajib MinIO terisi, MinIO dipakai dan Google Drive diabaikan untuk upload, daftar file, dan streaming media baru. Jika env MinIO hanya terisi sebagian, startup mencatat warning dan MinIO dinonaktifkan. Cek backend aktif lewat `GET /v1/media/status` (field `storage`: `minio` / `google_drive` / `null`).
+
+### Konfigurasi Media dari Dashboard Admin
+
+Tab **Media Storage** di Dashboard Admin menampilkan status konfigurasi aktif (backend, sumber `env`/`dashboard`, endpoint/bucket MinIO, folder Drive, status kredensial tanpa membocorkan secret) dan form untuk mengubah konfigurasi MinIO/Google Drive tanpa restart. Konfigurasi dashboard disimpan di tabel PostgreSQL `media_config` dan mengoverride env; tombol **Reset ke ENV** menghapus override tersebut. `MAX_UPLOAD_MB` tetap env-only (butuh restart karena body limit route dihitung saat startup).
+
+Guardrail keamanan:
+- Hanya user role `admin` (Bearer session/token) yang boleh membaca status atau mengubah config; endpoint `status`/`config` mengirim `Cache-Control: no-store`.
+- Secret (`MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`) dienkripsi at-rest dengan AES-256-GCM (key diturunkan dari `MEDIA_CONFIG_KEY`, fallback `ADMIN_TOKEN`) dan tidak pernah dikembalikan API; field secret kosong mempertahankan nilai lama.
+- Validasi input: `MINIO_ENDPOINT` hanya `http`/`https`, tanpa username/password/query/fragment, menolak host/IP link-local, multicast, unspecified, dan cloud metadata (`169.254.169.254`, `metadata.google.internal`, dll); nama bucket/region/ID folder divalidasi; ukuran body dibatasi.
+- Perubahan langsung diterapkan ke runtime, cache token Google Drive di-reset, verifikasi bucket MinIO dijalankan dengan timeout, dan setiap perubahan tercatat di activity log (`media.config.updated` / `media.config.reset`) tanpa mencatat secret.
 
 > **Penting saat pindah backend:** backend berlaku global. File lama yang tersimpan di Google Drive tidak otomatis muncul di daftar MinIO dan URL `/v1/media/{id}` lama tidak dilayani saat MinIO aktif (begitu juga sebaliknya). Upload ulang file yang masih dipakai dan perbarui URL di konten sebelum/selangsanya pindah backend. Metadata MinIO tersimpan di tabel PostgreSQL `media_objects`, sedangkan objek file ada di bucket MinIO—backup keduanya bersamaan.
 

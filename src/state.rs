@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 use crate::{
     config::AppConfig,
     db::DbPool,
-    media::{minio::MinioConfig, CachedAccessToken, DriveConfig},
+    media::{settings::{MediaStorageConfig, RuntimeMediaConfig}, CachedAccessToken},
     news::NewsCacheEntry,
     rate_limit::{self, RateLimiter},
 };
@@ -31,14 +31,20 @@ pub struct AppState {
     pub app_allowed_origins: Vec<String>,
     pub google_oauth_client_id: Option<String>,
     pub local_auth_enabled: bool,
-    pub drive_config: Option<DriveConfig>,
-    pub minio_config: Option<MinioConfig>,
+    pub media_config: Arc<RwLock<RuntimeMediaConfig>>,
+    pub media_env_config: MediaStorageConfig,
+    pub media_config_key: Option<[u8; 32]>,
     pub drive_token_cache: Arc<RwLock<Option<CachedAccessToken>>>,
     pub vps_snapshot_path: String,
 }
 
 impl AppState {
     pub fn from_config(db: DbPool, config: AppConfig) -> Self {
+        let media_env_config = MediaStorageConfig {
+            drive: config.drive_config.clone(),
+            minio: config.minio_config.clone(),
+        };
+        let media_config = RuntimeMediaConfig::from_env(media_env_config.clone());
         Self {
             db,
             started_at: Instant::now(),
@@ -57,8 +63,9 @@ impl AppState {
             app_allowed_origins: config.app_allowed_origins,
             google_oauth_client_id: config.google_oauth_client_id,
             local_auth_enabled: config.local_auth_enabled,
-            drive_config: config.drive_config,
-            minio_config: config.minio_config,
+            media_config: Arc::new(RwLock::new(media_config)),
+            media_env_config,
+            media_config_key: config.media_config_key,
             drive_token_cache: Arc::new(RwLock::new(None)),
             vps_snapshot_path: config.vps_snapshot_path,
         }

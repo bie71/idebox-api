@@ -149,6 +149,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/docs/reset-defaults", post(docs::reset_default_docs))
         .route("/v1/media/status", get(media::media_status))
+        .route(
+            "/v1/media/config",
+            axum::routing::put(media::save_media_config).delete(media::reset_media_config),
+        )
         .route("/v1/media", get(media::list_media))
         .route(
             "/v1/media/{id}",

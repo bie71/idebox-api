@@ -39,7 +39,8 @@ pub async fn upload_playground_media(
         ));
     };
 
-    if state.drive_config.is_none() && state.minio_config.is_none() {
+    let media_runtime = state.media_config.read().await.clone();
+    if media_runtime.active_backend().is_none() {
         return Err(action_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "Penyimpanan media (Google Drive / MinIO) belum dikonfigurasi di server.",
@@ -133,7 +134,7 @@ pub async fn upload_playground_media(
         .collect();
     let filename = format!("pg-u{}-{}-{}.{}", user.id, Utc::now().timestamp(), rand_code, ext);
     let size_bytes = bytes.len();
-    let target_folder = state.drive_config.as_ref().and_then(|cfg| {
+    let target_folder = media_runtime.storage.drive.as_ref().and_then(|cfg| {
         cfg.playground_folder_id
             .clone()
             .or_else(|| cfg.folder_id.clone())
@@ -248,7 +249,8 @@ pub async fn upload_profile_avatar(
         return Err(action_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
     };
 
-    if state.drive_config.is_none() && state.minio_config.is_none() {
+    let media_runtime = state.media_config.read().await.clone();
+    if media_runtime.active_backend().is_none() {
         return Err(action_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "Penyimpanan media (Google Drive / MinIO) belum dikonfigurasi di server.",
@@ -336,7 +338,7 @@ pub async fn upload_profile_avatar(
         .collect();
     let filename = format!("pg-avatar-u{}-{}-{}.{}", user.id, Utc::now().timestamp(), rand_code, ext);
     let size_bytes = bytes.len();
-    let target_folder = state.drive_config.as_ref().and_then(|cfg| {
+    let target_folder = media_runtime.storage.drive.as_ref().and_then(|cfg| {
         cfg.playground_folder_id
             .clone()
             .or_else(|| cfg.folder_id.clone())

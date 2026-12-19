@@ -1,6 +1,6 @@
 use axum::http::HeaderValue;
 
-use crate::media::{minio::MinioConfig, DriveConfig};
+use crate::media::{minio::MinioConfig, settings::derive_key, DriveConfig};
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -19,6 +19,7 @@ pub struct AppConfig {
     pub local_auth_enabled: bool,
     pub drive_config: Option<DriveConfig>,
     pub minio_config: Option<MinioConfig>,
+    pub media_config_key: Option<[u8; 32]>,
     pub vps_snapshot_path: String,
 }
 
@@ -109,6 +110,11 @@ impl AppConfig {
             }
         };
 
+        let admin_token = non_empty_env("ADMIN_TOKEN");
+        let media_config_key = derive_key(
+            non_empty_env("MEDIA_CONFIG_KEY").as_deref().or(admin_token.as_deref()),
+        );
+
         let local_auth_enabled = non_empty_env("LOCAL_AUTH_ENABLED")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
@@ -127,7 +133,7 @@ impl AppConfig {
             admin_password: non_empty_env("ADMIN_PASSWORD"),
             telegram_bot_token: non_empty_env("TELEGRAM_BOT_TOKEN"),
             telegram_chat_id: non_empty_env("TELEGRAM_CHAT_ID"),
-            admin_token: non_empty_env("ADMIN_TOKEN"),
+            admin_token,
             admin_allowed_origins: parse_origin_list(
                 "ADMIN_ALLOWED_ORIGINS",
                 &["https://www.idebox.my.id", "https://idebox.my.id"],
@@ -146,6 +152,7 @@ impl AppConfig {
             local_auth_enabled,
             drive_config,
             minio_config,
+            media_config_key,
             vps_snapshot_path: non_empty_env("VPS_SNAPSHOT_PATH")
                 .unwrap_or_else(|| "/etc/idebox-metrics/vps-snapshot.json".to_string()),
         }

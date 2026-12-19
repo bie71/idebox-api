@@ -96,6 +96,12 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             updated_by TEXT NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
+        "CREATE TABLE IF NOT EXISTS media_config (
+            key TEXT PRIMARY KEY,
+            value_cipher TEXT NOT NULL,
+            updated_by TEXT NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
         "CREATE TABLE IF NOT EXISTS docs_sections (
             id SERIAL PRIMARY KEY,
             slug TEXT UNIQUE NOT NULL,
