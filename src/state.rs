@@ -6,10 +6,10 @@ use tokio::sync::RwLock;
 
 use crate::{
     config::AppConfig,
-    db::DbPool,
-    media::{settings::{MediaStorageConfig, RuntimeMediaConfig}, CachedAccessToken},
-    news::NewsCacheEntry,
-    rate_limit::{self, RateLimiter},
+    infrastructure::database::DbPool,
+    infrastructure::storage::{settings::{MediaStorageConfig, RuntimeMediaConfig}, CachedAccessToken},
+    model::news::NewsCacheEntry,
+    infrastructure::rate_limit::{self, RateLimiter},
 };
 
 #[derive(Clone)]

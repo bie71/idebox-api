@@ -265,48 +265,26 @@ idebox-api/
 │   └── workflows/
 │       └── deploy.yml          # Build image GHCR & deploy SSH ke Podman Quadlet VPS
 ├── src/
-│   ├── auth/
-│   │   ├── mod.rs              # Modul auth admin
-│   │   ├── session.rs          # Session token admin 7 hari di PostgreSQL
-│   │   └── users.rs            # User admin, hash Argon2id & proteksi brute-force
-│   ├── media/
-│   │   ├── mod.rs              # Modul media storage & proxy streaming
-│   │   ├── drive.rs            # Backend Google Drive (OAuth2 refresh token)
-│   │   ├── minio.rs            # Backend MinIO / S3-compatible (SigV4)
-│   │   └── settings.rs         # Config media dari dashboard & enkripsi secret
-│   ├── playground/
-│   │   ├── mod.rs              # Modul Idebox Playground
-│   │   ├── admin.rs            # Monitoring & moderasi Playground untuk admin
-│   │   ├── auth.rs             # Login Google (id_token) & akun lokal
-│   │   ├── comments.rs         # CRUD komentar
-│   │   ├── common.rs           # Struct, helper & auth extractor Playground
-│   │   ├── friends.rs          # Pertemanan mutual, request & discover
-│   │   ├── inbox.rs            # Inbox chat pribadi (mutual, view-once atomik, pagination)
-│   │   ├── media.rs            # Upload media Playground (magic bytes, anti-IDOR)
-│   │   ├── posts.rs            # Postingan, styled text, reaction & pagination
-│   │   └── users.rs            # Profil, pengaturan & tutup akun
-│   ├── bins.rs                 # Webhook inspector / request bin
-│   ├── config.rs               # Konfigurasi env
-│   ├── contact.rs              # Contact form + Telegram + anti-spam
-│   ├── db.rs                   # Koneksi PostgreSQL & migrasi tabel
-│   ├── docs.rs                 # CMS dokumentasi Markdown
-│   ├── error.rs                # Error response & handling
-│   ├── grpc.rs                 # Handler gRPC health
-│   ├── helpers.rs              # Helper umum
-│   ├── inspect.rs              # Live SSL / DNS / HTTP inspector
-│   ├── logs.rs                 # Activity & security logs
-│   ├── main.rs                 # Entrypoint server Axum
-│   ├── news.rs                 # Agregator berita teknologi & keamanan
-│   ├── pagination.rs           # Helper paginasi
-│   ├── proxy.rs                # Proxy streaming media
-│   ├── rate_limit.rs           # Rate limiter in-memory
-│   ├── routes.rs               # Registrasi seluruh route HTTP
-│   ├── secret.rs               # Burn-after-reading secret share
-│   ├── short.rs                # URL shortener & click stats
-│   ├── site.rs                 # CMS config situs & menu dropdown
-│   ├── ssrf.rs                 # SSRF guard (blok IP privat/metadata)
-│   ├── state.rs                # Shared AppState
-│   └── vps.rs                  # Monitoring VPS
+│   ├── main.rs                 # Entrypoint, migrasi, seeding & background cleanup
+│   ├── state.rs                # Shared AppState (DB, limiter, cache, runtime config)
+│   ├── config/                 # Konfigurasi aplikasi & pemuatan environment
+│   │   ├── app.rs              # AppConfig::from_env (semua env dibaca di sini)
+│   │   └── env.rs              # Helper parsing env & origin list
+│   ├── constant/               # Konstanta: batas validasi, TTL, rate limit, allowlist, config key
+│   ├── model/                  # Struct request/response, entity & error response (ApiError/ActionError)
+│   ├── helper/                 # Helper umum: client IP, random ID, pagination, SSRF guard, validasi media
+│   ├── infrastructure/         # Detail teknis: database, storage, HTTP outbound, rate limit
+│   │   ├── database/           # PostgreSQL pool & migrasi
+│   │   ├── storage/            # Client Drive/MinIO & enkripsi konfigurasi media
+│   │   ├── http/               # Outbound HTTP/TLS/gRPC (inspect, proxy, grpc, news)
+│   │   └── rate_limit.rs       # Rate limiter in-memory
+│   ├── repository/             # Akses data/SQL per domain (auth, docs, media, playground, dll.)
+│   ├── usecase/                # Business logic per domain + orkestrasi repository/service
+│   ├── service/                # Layanan lintas domain (audit log, Telegram, VPS, dll.)
+│   └── delivery/
+│       └── http/
+│           ├── routes.rs       # Registrasi seluruh route HTTP, limit body & middleware
+│           └── handlers/       # Handler Axum tipis per domain (playground/ untuk subdomain)
 ├── Cargo.toml                  # Dependencies Rust & profil build
 ├── Cargo.lock                  # Lockfile dependensi
 ├── Dockerfile                  # Multi-stage build container
