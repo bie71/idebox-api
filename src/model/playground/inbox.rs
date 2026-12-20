@@ -65,8 +65,20 @@ pub struct InboxMessageItem {
     pub media_url: Option<String>,
     pub viewed: bool,
     pub viewed_at: Option<String>,
+    pub edited_at: Option<String>,
+    pub is_deleted: bool,
     pub created_at: String,
     pub is_mine: bool,
+}
+
+#[derive(Deserialize)]
+pub struct EditInboxMessageRequest {
+    pub content_text: String,
+}
+
+#[derive(Serialize)]
+pub struct InboxDeleteResponse {
+    pub ok: bool,
 }
 
 #[derive(Serialize)]

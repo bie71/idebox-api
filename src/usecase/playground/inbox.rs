@@ -15,11 +15,11 @@ use crate::{
     model::{
         error::{action_err, ActionError},
         playground::inbox::{
-            InboxConversationItem, InboxLatestMessage, InboxMessageItem, InboxMessagePreview,
-            InboxPeer, InboxReadResponse, InboxUnreadResponse, ListInboxConversationsQuery,
-            ListInboxConversationsResponse, ListInboxMessagesQuery, ListInboxMessagesResponse,
-            OpenInboxConversationRequest, OpenInboxConversationResponse, INBOX_CONVERSATION_PAGE_LIMIT,
-            INBOX_MESSAGE_PAGE_LIMIT,
+            EditInboxMessageRequest, InboxConversationItem, InboxDeleteResponse, InboxLatestMessage,
+            InboxMessageItem, InboxMessagePreview, InboxPeer, InboxReadResponse, InboxUnreadResponse,
+            ListInboxConversationsQuery, ListInboxConversationsResponse, ListInboxMessagesQuery,
+            ListInboxMessagesResponse, OpenInboxConversationRequest, OpenInboxConversationResponse,
+            INBOX_CONVERSATION_PAGE_LIMIT, INBOX_MESSAGE_PAGE_LIMIT,
         },
     },
     repository::playground::inbox as inbox_repo,
@@ -54,8 +54,9 @@ fn message_preview(message_type: &str, content_text: &str, viewed: bool) -> Stri
 
 fn map_message_item(row: InboxMessageRow, base_url: &str, viewer_id: i32) -> InboxMessageItem {
     let is_mine = row.sender_id == viewer_id;
+    let is_deleted = row.deleted_at.is_some();
     let viewed = row.viewed_at.is_some();
-    let media_url = if row.message_type == "image" && !row.media_file_id.is_empty() {
+    let media_url = if !is_deleted && row.message_type == "image" && !row.media_file_id.is_empty() {
         Some(format!("{base_url}/v1/playground/inbox/media/{}", row.id))
     } else {
         None
@@ -69,6 +70,8 @@ fn map_message_item(row: InboxMessageRow, base_url: &str, viewer_id: i32) -> Inb
         media_url,
         viewed,
         viewed_at: row.viewed_at.map(|dt| dt.to_rfc3339()),
+        edited_at: row.edited_at.map(|dt| dt.to_rfc3339()),
+        is_deleted,
         created_at: row.created_at.to_rfc3339(),
         is_mine,
     }
@@ -584,11 +587,107 @@ pub async fn send_inbox_message(
         content_text,
         media_file_id,
         viewed_at: None,
+        edited_at: None,
+        deleted_at: None,
         created_at: conversation_created_at,
     };
     let base_url = state.public_base_url.trim_end_matches('/');
     let item = map_message_item(item_row, base_url, user.id);
     Ok((StatusCode::CREATED, Json(item)))
+}
+
+pub async fn edit_inbox_message(
+    state: &AppState,
+    headers: &HeaderMap,
+    message_id: i64,
+    payload: EditInboxMessageRequest,
+) -> Result<Json<InboxMessageItem>, ActionErr> {
+    let Some(user) = verify_playground_user(state, headers).await else {
+        return Err(action_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let row = inbox_repo::find_message_access(&state.db, message_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("load inbox message for edit failed: {e}");
+            action_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat pesan.")
+        })?;
+    let Some(row) = row else {
+        return Err(action_err(StatusCode::NOT_FOUND, "Pesan tidak ditemukan."));
+    };
+    require_conversation_access(state, row.conversation_id, user.id).await?;
+    if row.deleted_at.is_some() {
+        return Err(action_err(StatusCode::NOT_FOUND, "Pesan sudah dihapus."));
+    }
+    if row.sender_id != user.id {
+        return Err(action_err(
+            StatusCode::FORBIDDEN,
+            "Anda hanya dapat mengedit pesan sendiri.",
+        ));
+    }
+    if row.message_type != "text" {
+        return Err(action_err(
+            StatusCode::BAD_REQUEST,
+            "Hanya pesan teks yang dapat diedit.",
+        ));
+    }
+
+    let text = sanitize_plain_text(&payload.content_text, MAX_TEXT_CHARS, false)
+        .map_err(|m| action_err(StatusCode::BAD_REQUEST, m))?;
+
+    let updated = inbox_repo::update_message_text(&state.db, message_id, user.id, &text)
+        .await
+        .map_err(|e| {
+            tracing::error!("update inbox message failed: {e}");
+            action_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal mengedit pesan.")
+        })?
+        .ok_or_else(|| action_err(StatusCode::NOT_FOUND, "Pesan tidak ditemukan."))?;
+
+    let base_url = state.public_base_url.trim_end_matches('/');
+    Ok(Json(map_message_item(updated, base_url, user.id)))
+}
+
+pub async fn delete_inbox_message(
+    state: &AppState,
+    headers: &HeaderMap,
+    message_id: i64,
+) -> Result<Json<InboxDeleteResponse>, ActionErr> {
+    let Some(user) = verify_playground_user(state, headers).await else {
+        return Err(action_err(StatusCode::UNAUTHORIZED, "Unauthorized"));
+    };
+
+    let row = inbox_repo::find_message_access(&state.db, message_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("load inbox message for delete failed: {e}");
+            action_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal memuat pesan.")
+        })?;
+    let Some(row) = row else {
+        return Err(action_err(StatusCode::NOT_FOUND, "Pesan tidak ditemukan."));
+    };
+    require_conversation_access(state, row.conversation_id, user.id).await?;
+    if row.sender_id != user.id {
+        return Err(action_err(
+            StatusCode::FORBIDDEN,
+            "Anda hanya dapat menghapus pesan sendiri.",
+        ));
+    }
+
+    inbox_repo::soft_delete_message(&state.db, message_id, user.id)
+        .await
+        .map_err(|e| {
+            tracing::error!("delete inbox message failed: {e}");
+            action_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menghapus pesan.")
+        })?;
+
+    if !row.media_file_id.is_empty() {
+        crate::usecase::media::delete_object_best_effort(state, &row.media_file_id).await;
+    }
+    if let Err(e) = inbox_repo::resync_conversation_last_message(&state.db, row.conversation_id).await {
+        tracing::warn!("resync inbox conversation last message failed: {e}");
+    }
+
+    Ok(Json(InboxDeleteResponse { ok: true }))
 }
 
 pub async fn mark_inbox_conversation_read(

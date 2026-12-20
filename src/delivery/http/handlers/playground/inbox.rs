@@ -9,9 +9,10 @@ use crate::{
     model::{
         error::ActionError,
         playground::inbox::{
-            InboxMessageItem, InboxReadResponse, InboxUnreadResponse,
-            ListInboxConversationsQuery, ListInboxConversationsResponse, ListInboxMessagesQuery,
-            ListInboxMessagesResponse, OpenInboxConversationRequest, OpenInboxConversationResponse,
+            EditInboxMessageRequest, InboxDeleteResponse, InboxMessageItem, InboxReadResponse,
+            InboxUnreadResponse, ListInboxConversationsQuery, ListInboxConversationsResponse,
+            ListInboxMessagesQuery, ListInboxMessagesResponse, OpenInboxConversationRequest,
+            OpenInboxConversationResponse,
         },
     },
     usecase::playground::inbox as inbox_usecase,
@@ -52,6 +53,23 @@ pub async fn send_inbox_message(
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<InboxMessageItem>), ActionErr> {
     inbox_usecase::send_inbox_message(&state, &headers, conversation_id, multipart).await
+}
+
+pub async fn edit_inbox_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(message_id): Path<i64>,
+    Json(payload): Json<EditInboxMessageRequest>,
+) -> Result<Json<InboxMessageItem>, ActionErr> {
+    inbox_usecase::edit_inbox_message(&state, &headers, message_id, payload).await
+}
+
+pub async fn delete_inbox_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(message_id): Path<i64>,
+) -> Result<Json<InboxDeleteResponse>, ActionErr> {
+    inbox_usecase::delete_inbox_message(&state, &headers, message_id).await
 }
 
 pub async fn mark_inbox_conversation_read(

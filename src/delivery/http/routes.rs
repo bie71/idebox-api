@@ -84,6 +84,10 @@ pub fn build_router(state: AppState) -> Router {
             get(playground::serve_inbox_media),
         )
         .route(
+            "/v1/playground/inbox/messages/{id}",
+            patch(playground::edit_inbox_message).delete(playground::delete_inbox_message),
+        )
+        .route(
             "/v1/playground/inbox/messages/{id}/open",
             post(playground::open_inbox_view_once),
         )

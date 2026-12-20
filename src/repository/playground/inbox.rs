@@ -42,6 +42,8 @@ pub struct InboxMessageRow {
     pub content_text: String,
     pub media_file_id: String,
     pub viewed_at: Option<DateTime<Utc>>,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -55,9 +57,19 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for InboxMessageRow {
             content_text: row.try_get("content_text")?,
             media_file_id: row.try_get("media_file_id")?,
             viewed_at: row.try_get("viewed_at")?,
+            edited_at: row.try_get("edited_at")?,
+            deleted_at: row.try_get("deleted_at")?,
             created_at: row.try_get("created_at")?,
         })
     }
+}
+
+pub struct MessageAccessRow {
+    pub conversation_id: i64,
+    pub sender_id: i32,
+    pub message_type: String,
+    pub media_file_id: String,
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 pub struct InsertedMessageRow {
@@ -148,7 +160,7 @@ pub async fn list_conversations(
          LEFT JOIN LATERAL (
            SELECT m.id, m.sender_id, m.message_type, m.content_text, m.viewed_at, m.created_at
            FROM playground_inbox_messages m
-           WHERE m.conversation_id = c.id
+           WHERE m.conversation_id = c.id AND m.deleted_at IS NULL
            ORDER BY m.id DESC
            LIMIT 1
          ) lm ON TRUE
@@ -201,6 +213,7 @@ pub async fn load_unread_counts(
          FROM playground_inbox_conversations c
          LEFT JOIN playground_inbox_messages m
            ON m.conversation_id = c.id
+          AND m.deleted_at IS NULL
           AND m.sender_id <> $2
           AND m.id > CASE WHEN c.user_low_id = $2 THEN c.last_read_low_id ELSE c.last_read_high_id END
          WHERE c.id = ANY($1)
@@ -282,7 +295,7 @@ pub async fn list_messages_after(
 ) -> Result<Vec<InboxMessageRow>, sqlx::Error> {
     sqlx::query_as::<_, InboxMessageRow>(
         "SELECT id, conversation_id, sender_id, message_type, content_text,
-                media_file_id, viewed_at, created_at
+                media_file_id, viewed_at, edited_at, deleted_at, created_at
          FROM playground_inbox_messages
          WHERE conversation_id = $1 AND id > $2
          ORDER BY id ASC
@@ -303,7 +316,7 @@ pub async fn list_messages_before(
 ) -> Result<Vec<InboxMessageRow>, sqlx::Error> {
     sqlx::query_as::<_, InboxMessageRow>(
         "SELECT id, conversation_id, sender_id, message_type, content_text,
-                media_file_id, viewed_at, created_at
+                media_file_id, viewed_at, edited_at, deleted_at, created_at
          FROM playground_inbox_messages
          WHERE conversation_id = $1
            AND ($2::bigint IS NULL OR id < $2)
@@ -347,7 +360,7 @@ pub async fn insert_message(
             (conversation_id, sender_id, message_type, content_text, media_file_id, media_mime, media_size)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id, conversation_id, sender_id, message_type, content_text,
-                   media_file_id, viewed_at, created_at",
+                   media_file_id, viewed_at, edited_at, deleted_at, created_at",
     )
     .bind(conversation_id)
     .bind(sender_id)
@@ -429,6 +442,7 @@ pub async fn unread_total(pool: &PgPool, user_id: i32) -> Result<i64, sqlx::Erro
            ON peer.id = CASE WHEN c.user_low_id = $1 THEN c.user_high_id ELSE c.user_low_id END
          WHERE (c.user_low_id = $1 OR c.user_high_id = $1)
            AND peer.status = 'active'
+           AND m.deleted_at IS NULL
            AND m.sender_id <> $1
            AND m.id > CASE WHEN c.user_low_id = $1 THEN c.last_read_low_id ELSE c.last_read_high_id END
            AND EXISTS (
@@ -457,6 +471,7 @@ pub async fn latest_unread(pool: &PgPool, user_id: i32) -> Result<Option<LatestU
          WHERE (c.user_low_id = $1 OR c.user_high_id = $1)
            AND peer.status = 'active'
            AND sender.status = 'active'
+           AND m.deleted_at IS NULL
            AND m.sender_id <> $1
            AND EXISTS (
              SELECT 1 FROM playground_friendships f
@@ -494,7 +509,7 @@ pub async fn find_message_media(
     let row = sqlx::query(
         "SELECT conversation_id, message_type, media_file_id
          FROM playground_inbox_messages
-         WHERE id = $1",
+         WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(message_id)
     .fetch_optional(pool)
@@ -514,7 +529,7 @@ pub async fn find_view_once(
     let row = sqlx::query(
         "SELECT conversation_id, sender_id, message_type, viewed_at
          FROM playground_inbox_messages
-         WHERE id = $1",
+         WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(message_id)
     .fetch_optional(pool)
@@ -539,6 +554,7 @@ pub async fn claim_view_once(
          WHERE id = $1
            AND message_type = 'view_once'
            AND viewed_at IS NULL
+           AND deleted_at IS NULL
            AND sender_id <> $2
          RETURNING media_file_id, media_mime",
     )
@@ -565,4 +581,92 @@ pub async fn release_view_once(pool: &PgPool, message_id: i64, user_id: i32) {
     .bind(user_id)
     .execute(pool)
     .await;
+}
+
+pub async fn find_message_access(
+    pool: &PgPool,
+    message_id: i64,
+) -> Result<Option<MessageAccessRow>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT conversation_id, sender_id, message_type, media_file_id, deleted_at
+         FROM playground_inbox_messages
+         WHERE id = $1",
+    )
+    .bind(message_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|r| MessageAccessRow {
+        conversation_id: r.try_get("conversation_id").unwrap_or(0),
+        sender_id: r.try_get("sender_id").unwrap_or(0),
+        message_type: r.try_get("message_type").unwrap_or_default(),
+        media_file_id: r.try_get("media_file_id").unwrap_or_default(),
+        deleted_at: r.try_get("deleted_at").ok().flatten(),
+    }))
+}
+
+pub async fn update_message_text(
+    pool: &PgPool,
+    message_id: i64,
+    sender_id: i32,
+    content_text: &str,
+) -> Result<Option<InboxMessageRow>, sqlx::Error> {
+    sqlx::query_as::<_, InboxMessageRow>(
+        "UPDATE playground_inbox_messages
+         SET content_text = $3, edited_at = NOW()
+         WHERE id = $1
+           AND sender_id = $2
+           AND message_type = 'text'
+           AND deleted_at IS NULL
+         RETURNING id, conversation_id, sender_id, message_type, content_text,
+                   media_file_id, viewed_at, edited_at, deleted_at, created_at",
+    )
+    .bind(message_id)
+    .bind(sender_id)
+    .bind(content_text)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn soft_delete_message(
+    pool: &PgPool,
+    message_id: i64,
+    sender_id: i32,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE playground_inbox_messages
+         SET deleted_at = COALESCE(deleted_at, NOW()),
+             content_text = '',
+             media_file_id = '',
+             media_mime = '',
+             media_size = 0
+         WHERE id = $1 AND sender_id = $2",
+    )
+    .bind(message_id)
+    .bind(sender_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn resync_conversation_last_message(
+    pool: &PgPool,
+    conversation_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE playground_inbox_conversations c
+         SET last_message_id = COALESCE((
+               SELECT MAX(m.id) FROM playground_inbox_messages m
+               WHERE m.conversation_id = c.id AND m.deleted_at IS NULL
+             ), 0),
+             last_message_at = COALESCE((
+               SELECT MAX(m.created_at) FROM playground_inbox_messages m
+               WHERE m.conversation_id = c.id AND m.deleted_at IS NULL
+             ), c.created_at)
+         WHERE c.id = $1",
+    )
+    .bind(conversation_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
 }

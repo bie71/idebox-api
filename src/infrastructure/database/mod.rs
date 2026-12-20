@@ -256,6 +256,10 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             ON playground_inbox_messages(conversation_id, id DESC)",
         "CREATE INDEX IF NOT EXISTS idx_playground_inbox_messages_sender_created
             ON playground_inbox_messages(sender_id, created_at DESC)",
+        "ALTER TABLE playground_inbox_messages
+            ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ",
+        "ALTER TABLE playground_inbox_messages
+            ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
     ];
 
     for sql in statements {
