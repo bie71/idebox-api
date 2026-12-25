@@ -165,8 +165,10 @@ impl AppConfig {
                 &[
                     "https://www.idebox.my.id",
                     "https://idebox.my.id",
+                    "https://arcade.idebox.my.id",
                     "https://playground.idebox.my.id",
                     "https://mock.idebox.my.id",
+                    "http://localhost:5199",
                 ],
             ),
             google_oauth_client_id: non_empty_env("GOOGLE_OAUTH_CLIENT_ID")
