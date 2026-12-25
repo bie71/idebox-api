@@ -15,3 +15,4 @@ pub mod short;
 pub mod site;
 pub mod vps;
 pub mod system;
+pub mod arcade;

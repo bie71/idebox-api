@@ -15,7 +15,7 @@ use tower_http::{
 
 use crate::{
     delivery::http::handlers::{
-        auth, bins, contact, docs, grpc, inspect, logs, media, news, playground, proxy, secret,
+        arcade, auth, bins, contact, docs, grpc, inspect, logs, media, news, playground, proxy, secret,
         short, site, system, vps,
     },
     AppState,
@@ -221,6 +221,12 @@ pub fn build_router(state: AppState) -> Router {
             delete(playground::admin_delete_comment),
         )
         .route("/v1/admin/vps/status", get(vps::get_vps_status))
+        .route("/v1/arcade/scores", post(arcade::submit_score))
+        .route("/v1/arcade/leaderboard/{game_id}", get(arcade::leaderboard))
+        .route(
+            "/v1/arcade/progress/{game_id}",
+            get(arcade::get_progress).put(arcade::put_progress),
+        )
         .layer(RequestBodyLimitLayer::new(128 * 1024));
 
     let no_store_router = Router::new()

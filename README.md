@@ -105,6 +105,12 @@ Backend storage dipilih otomatis: **MinIO** jika `MINIO_ENDPOINT` + `MINIO_ACCES
 - `GET /v1/playground/admin/users`, `PATCH /v1/playground/admin/users/{id}`, `GET /v1/playground/admin/posts`, `DELETE /v1/playground/admin/posts/{id}`, `DELETE /v1/playground/admin/comments/{id}` — Monitoring user (avatar, email, statistik like/komentar, siapa saja yang react/comment) & moderasi (admin).
 - `GET/POST /v1/playground/inbox/conversations`, `GET/POST /v1/playground/inbox/conversations/{id}/messages`, `POST /v1/playground/inbox/conversations/{id}/read`, `GET /v1/playground/inbox/unread`, `GET /v1/playground/inbox/media/{id}`, `POST /v1/playground/inbox/messages/{id}/open` — Inbox chat pribadi khusus teman mutual: teks, gambar, foto view-once atomik (`no-store`, objek media dihapus setelah dibuka), cursor pagination & unread summary.
 
+### 13. Idebox Arcade (Skor, Leaderboard & Progres)
+- `POST /v1/arcade/scores` — Submit skor game (auth session `pg_*`). Body: `{ "game_id": "<id>", "score": 1234, "meta": {} }` (`meta` opsional, maks 4 KB). Skor dibatasi 0..100 miliar. Respons: `{ ok, score, best, personal_best }`.
+- `GET /v1/arcade/leaderboard/{game_id}` — Top 10 skor per game (join nama + avatar `playground_users`, tanpa auth). Respons: `{ ok, game_id, entries: [{ user_id, name, avatar_url, score, created_at }] }`.
+- `GET /v1/arcade/progress/{game_id}` — Muat state progres JSON per user (auth `pg_*`). Respons: `{ ok, game_id, progress }` (`null` bila belum ada).
+- `PUT /v1/arcade/progress/{game_id}` — Simpan state progres JSON (auth `pg_*`, objek JSON maks 32 KB, upsert per user+game).
+
 ### 12. Site Config CMS & Dokumentasi
 - `GET /v1/site/config`, `PUT /v1/site/config`, `DELETE /v1/site/config` — Baca/simpan/reset konfigurasi situs & grup menu navigasi (`JSONB`).
 - `GET /v1/docs`, `POST /v1/docs`, `PUT /v1/docs/{id}`, `DELETE /v1/docs/{id}`, `POST /v1/docs/reset-defaults` — Manajemen konten halaman `/docs`.

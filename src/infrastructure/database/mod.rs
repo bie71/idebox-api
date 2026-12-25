@@ -260,6 +260,25 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ",
         "ALTER TABLE playground_inbox_messages
             ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+        "CREATE TABLE IF NOT EXISTS arcade_scores (
+            id BIGSERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            game_id TEXT NOT NULL,
+            score BIGINT NOT NULL,
+            meta JSONB,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_arcade_scores_game_score
+            ON arcade_scores(game_id, score DESC, created_at ASC)",
+        "CREATE INDEX IF NOT EXISTS idx_arcade_scores_user
+            ON arcade_scores(user_id)",
+        "CREATE TABLE IF NOT EXISTS arcade_progress (
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            game_id TEXT NOT NULL,
+            state JSONB NOT NULL DEFAULT '{}'::jsonb,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (user_id, game_id)
+        )",
     ];
 
     for sql in statements {
