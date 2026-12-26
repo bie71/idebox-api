@@ -309,6 +309,10 @@ pub async fn accept_friend_request(
         ));
     }
 
+    // Gamification (best-effort): first-friend achievement for both sides.
+    crate::usecase::playground::streak::unlock(state, user.id, "first_friend").await;
+    crate::usecase::playground::streak::unlock(state, requester_id, "first_friend").await;
+
     Ok(Json(FriendActionResponse {
         ok: true,
         status: "accepted".to_string(),

@@ -565,6 +565,10 @@ pub async fn send_inbox_message(
         ));
     }
 
+    // Gamification (best-effort): daily streak + first-chat achievement.
+    crate::usecase::playground::streak::touch_streak(state, user.id).await;
+    crate::usecase::playground::streak::unlock(state, user.id, "first_chat").await;
+
     if message_type != "text" {
         crate::service::audit::record_log(
             &state.db,

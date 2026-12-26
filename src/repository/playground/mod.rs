@@ -7,3 +7,5 @@ pub mod media;
 pub mod users;
 pub mod admin;
 pub mod common;
+pub mod streak;
+pub mod wordle;

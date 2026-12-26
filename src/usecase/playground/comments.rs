@@ -175,6 +175,10 @@ pub async fn create_comment(
         .await
         .map_err(|_| action_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menyimpan komentar."))?;
 
+    // Gamification (best-effort): daily streak + first-comment achievement.
+    crate::usecase::playground::streak::touch_streak(state, user.id).await;
+    crate::usecase::playground::streak::unlock(state, user.id, "first_comment").await;
+
     let comment_id = row.id;
     let created_at = row.created_at;
 

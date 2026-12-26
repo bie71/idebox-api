@@ -70,6 +70,22 @@ pub async fn leaderboard(
         })
 }
 
+/// Cross-game ranking: sum of each player's best score per game.
+pub async fn all_leaderboard(
+    state: &AppState,
+    limit: i64,
+) -> Result<Vec<arcade_repo::LeaderboardEntry>, HandlerErr> {
+    arcade_repo::all_leaderboard(&state.db, limit)
+        .await
+        .map_err(|e| {
+            tracing::error!("arcade all-leaderboard failed: {e}");
+            action_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Gagal memuat leaderboard.",
+            )
+        })
+}
+
 pub async fn get_progress(
     state: &AppState,
     user_id: i32,

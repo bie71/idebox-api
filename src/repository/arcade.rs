@@ -87,6 +87,43 @@ pub async fn leaderboard(
         .collect())
 }
 
+/// Cross-game ranking: each player's best score per game, summed.
+pub async fn all_leaderboard(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<LeaderboardEntry>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT best.user_id, u.name, u.avatar_url, SUM(best.score)::bigint AS score, MAX(best.created_at) AS created_at
+         FROM (
+             SELECT user_id, game_id, MAX(score) AS score, MAX(created_at) AS created_at
+             FROM arcade_scores
+             GROUP BY user_id, game_id
+         ) best
+         JOIN playground_users u ON u.id = best.user_id
+         WHERE u.status = 'active'
+         GROUP BY best.user_id, u.name, u.avatar_url
+         ORDER BY score DESC
+         LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .iter()
+        .map(|row| LeaderboardEntry {
+            user_id: row.try_get::<i32, _>("user_id").unwrap_or(0),
+            name: row.try_get::<String, _>("name").unwrap_or_default(),
+            avatar_url: row.try_get::<String, _>("avatar_url").unwrap_or_default(),
+            score: row.try_get::<i64, _>("score").unwrap_or(0),
+            created_at: row
+                .try_get::<DateTime<Utc>, _>("created_at")
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default(),
+        })
+        .collect())
+}
+
 pub async fn get_progress(pool: &PgPool, user_id: i32, game_id: &str) -> Option<ProgressRow> {
     let row = sqlx::query(
         "SELECT state, updated_at FROM arcade_progress WHERE user_id = $1 AND game_id = $2",

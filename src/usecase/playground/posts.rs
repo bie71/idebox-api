@@ -307,6 +307,10 @@ pub async fn create_post(
         action_err(StatusCode::INTERNAL_SERVER_ERROR, "Gagal menyimpan postingan.")
     })?;
 
+    // Gamification (best-effort): daily streak + first-post achievement.
+    crate::usecase::playground::streak::touch_streak(state, user.id).await;
+    crate::usecase::playground::streak::unlock(state, user.id, "first_post").await;
+
     let post_id = row.id;
     let created_at = row.created_at;
 
@@ -557,6 +561,10 @@ pub async fn toggle_reaction(
     }
 
     let existing = posts_repo::find_reaction(&state.db, post_id, user.id).await;
+
+    // Gamification (best-effort): daily streak + first-reaction achievement.
+    crate::usecase::playground::streak::touch_streak(state, user.id).await;
+    crate::usecase::playground::streak::unlock(state, user.id, "first_reaction").await;
 
     let viewer_reaction = if existing.as_deref() == Some(rtype.as_str()) {
         posts_repo::delete_reaction(&state.db, post_id, user.id)

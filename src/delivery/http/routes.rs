@@ -222,10 +222,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/admin/vps/status", get(vps::get_vps_status))
         .route("/v1/arcade/scores", post(arcade::submit_score))
+        .route("/v1/arcade/leaderboard/all", get(arcade::all_leaderboard))
         .route("/v1/arcade/leaderboard/{game_id}", get(arcade::leaderboard))
         .route(
             "/v1/arcade/progress/{game_id}",
             get(arcade::get_progress).put(arcade::put_progress),
+        )
+        .route("/v1/playground/streak", get(playground::get_streak))
+        .route(
+            "/v1/playground/wordle",
+            get(playground::get_wordle_state).post(playground::submit_wordle_guess),
         )
         .layer(RequestBodyLimitLayer::new(128 * 1024));
 

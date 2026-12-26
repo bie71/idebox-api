@@ -279,6 +279,34 @@ async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY (user_id, game_id)
         )",
+        "CREATE TABLE IF NOT EXISTS playground_streaks (
+            user_id INTEGER PRIMARY KEY REFERENCES playground_users(id) ON DELETE CASCADE,
+            current_streak INTEGER NOT NULL DEFAULT 0,
+            best_streak INTEGER NOT NULL DEFAULT 0,
+            last_active_date DATE,
+            total_days BIGINT NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )",
+        "CREATE TABLE IF NOT EXISTS playground_achievements (
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            achievement_id TEXT NOT NULL,
+            unlocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (user_id, achievement_id)
+        )",
+        "CREATE TABLE IF NOT EXISTS playground_wordle_days (
+            day DATE PRIMARY KEY,
+            answer TEXT NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS playground_wordle_guesses (
+            user_id INTEGER NOT NULL REFERENCES playground_users(id) ON DELETE CASCADE,
+            day DATE NOT NULL REFERENCES playground_wordle_days(day) ON DELETE CASCADE,
+            guess_number INTEGER NOT NULL,
+            guess TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (user_id, day, guess_number)
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_playground_wordle_guesses_day
+            ON playground_wordle_guesses(day, guess_number)",
     ];
 
     for sql in statements {

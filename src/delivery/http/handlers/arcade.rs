@@ -89,6 +89,10 @@ pub async fn submit_score(
         arcade_usecase::submit_score(&state, user.id, &game_id, payload.score, payload.meta)
             .await?;
 
+    // Best-effort gamification hooks: daily streak + first-score achievement.
+    crate::usecase::playground::streak::touch_streak(&state, user.id).await;
+    crate::usecase::playground::streak::unlock(&state, user.id, "arcade_record").await;
+
     Ok(Json(SubmitScoreResponse {
         ok: true,
         score: payload.score,
@@ -118,6 +122,29 @@ pub async fn leaderboard(
     Ok(Json(LeaderboardResponse {
         ok: true,
         game_id,
+        entries,
+    }))
+}
+
+/// Cross-game leaderboard: sum of every player's best per game, ranked.
+pub async fn all_leaderboard(
+    state: State<AppState>,
+) -> Result<Json<LeaderboardResponse>, (StatusCode, Json<ActionError>)> {
+    let entries = arcade_usecase::all_leaderboard(&state, 10)
+        .await?
+        .into_iter()
+        .map(|e: RepoLeaderboardEntry| LeaderboardEntry {
+            user_id: e.user_id,
+            name: e.name,
+            avatar_url: e.avatar_url,
+            score: e.score,
+            created_at: e.created_at,
+        })
+        .collect();
+
+    Ok(Json(LeaderboardResponse {
+        ok: true,
+        game_id: "all".to_string(),
         entries,
     }))
 }
